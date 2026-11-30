@@ -494,6 +494,9 @@ export default function (pi: ExtensionAPI) {
   const continuationScope = (ctx: ExtensionContext) => ({ sessionId: ctx.sessionManager.getSessionId(), cwd: ctx.cwd });
   let provenance: "user" | "peer" | "mesh" | "unknown" = "unknown";
   let inputSource: "user" | "unknown" = "unknown";
+  // Role of the first prompt message of the logical turn: a handled input leaves provenance "user"
+  // behind, so a later notification-triggered run must not count as the user's own turn.
+  let turnPrompt: "user" | "custom" | undefined;
   let activeSignal: AbortSignal | undefined;
   let unwatch = () => {};
   let epoch = 0;
@@ -1151,7 +1154,7 @@ export default function (pi: ExtensionAPI) {
       if (managed) { shuttingDown = true; return; }
       process.on("beforeExit", beforeExit);
       installRpc();
-      stopped = false; turnCancelled = false; terminalSuccess = false; phase = ctx.isIdle() ? "idle" : "preflight"; provenance = "unknown"; inputSource = "unknown";
+      stopped = false; showPaused(ctx, false); turnCancelled = false; terminalSuccess = false; phase = ctx.isIdle() ? "idle" : "preflight"; provenance = "unknown"; inputSource = "unknown"; turnPrompt = undefined;
       budget = TOTAL_BUDGET; statuses.clear(); rpcRequests.clear();
       currentCtx = ctx;
       if (ctx.mode === "tui") {
@@ -1240,6 +1243,7 @@ export default function (pi: ExtensionAPI) {
     currentCtx = ctx;
     // agent_start is low-level: internal retry/continuation inherits logical authority.
     if (phase !== "busy" && provenance !== "peer") provenance = inputSource;
+    if (phase !== "busy") turnPrompt = undefined;
     terminalSuccess = false;
     inputSource = "unknown";
     phase = "busy"; epoch++;
@@ -1253,6 +1257,7 @@ export default function (pi: ExtensionAPI) {
     if (!observes(ctx)) return;
     const message = event.message;
     if (message.role !== "custom" && message.role !== "user") return;
+    if (phase === "busy" && !turnPrompt) turnPrompt = message.role;
     // A custom message this process delivered (peer submits arrive with peer
     // provenance) marks the logical turn as notification-driven and trusted.
     if (message.role === "custom" && provenance !== "peer") {
@@ -1284,12 +1289,13 @@ export default function (pi: ExtensionAPI) {
     // Ordinary completion notifications are trusted even without a Mesh permit.
     const safe = terminalSuccess && !!activeSignal && !activeSignal.aborted && (provenance !== "unknown" || notificationTurn) && !turnCancelled;
     if (!safe) latch(); // Includes error/backoff cancellation and unobserved terminal outcome.
-    // Only interactive or rpc input sets provenance "user", and peer text cannot enter while stopped,
-    // so this gate is reachable by the local user alone; a notification or idle settle never reopens.
-    else if (stopped && provenance === "user" && pi.getFlag("cross-session-auto-resume") === true && !shuttingDown) reopen(ctx);
+    // Only interactive or rpc input sets provenance "user", and peer text cannot enter while stopped.
+    // The run must also start from the user's own prompt message: a notification run after a handled
+    // input inherits the stale "user" provenance but starts from a custom message, so it never reopens.
+    else if (stopped && provenance === "user" && turnPrompt === "user" && pi.getFlag("cross-session-auto-resume") === true && !shuttingDown) reopen(ctx);
     unwatch(); unwatch = () => {}; activeSignal = undefined;
     continuations.settle();
-    phase = "idle"; provenance = "unknown"; submittedKey = undefined; notificationTurn = false;
+    phase = "idle"; provenance = "unknown"; submittedKey = undefined; notificationTurn = false; turnPrompt = undefined;
     peerTurn = undefined; notificationGoals = [];
     const settledEpoch = ++epoch;
     setCurrent(ctx, { status: "idle" });
