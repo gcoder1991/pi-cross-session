@@ -3,7 +3,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { component, wire, message, info } from './support/component.mjs';
-import { until } from './support/sdk.mjs';
+import { until, make, send, hold } from './support/sdk.mjs';
+
+// The real SDK emits message_start for the user's prompt right after agent_start; the stub does not.
+async function userTurn(b) { await b.busy('interactive'); await b.emit('message_start', { message: { role: 'user', content: [] } }); }
 
 async function latched(b) {
   await b.busy(); b.controller.abort(); await b.settled(false);
@@ -15,7 +18,7 @@ test('auto-resume: the next clean local user turn reopens the inbox, with no /cr
   try {
     await latched(b);
     assert.equal((await wire(a, b, message('during the latch'))).status, 'stopped');
-    await b.busy('interactive');
+    await userTurn(b);
     assert.equal((await wire(a, b, message('during the user turn'))).status, 'stopped', 'still closed until the user turn ends');
     await b.settled();
     assert.equal(info(b).stopped, false, 'the clean user turn reopened the inbox');
@@ -54,13 +57,13 @@ test('auto-resume: a user turn that is aborted or fails keeps the inbox closed',
   const a = await component('ar4-A'), b = await component('ar4-B', { autoResume: true, rpc: true });
   try {
     await latched(b);
-    await b.busy('interactive'); b.controller.abort(); await b.settled(false);
+    await userTurn(b); b.controller.abort(); await b.settled(false);
     assert.equal(info(b).stopped, true, 'aborted user turn');
-    await b.busy('interactive');
+    await userTurn(b);
     await b.emit('message_end', { message: { role: 'assistant', stopReason: 'error' } });
     await b.settled(false);
     assert.equal(info(b).stopped, true, 'failed user turn');
-    await b.busy('interactive');
+    await userTurn(b);
     await b.emit('message_end', { message: { role: 'assistant', stopReason: 'length' } });
     await b.settled(false);
     assert.equal(info(b).stopped, true, 'user turn that ended on length');
@@ -71,8 +74,47 @@ test('without the flag a clean user turn keeps the inbox closed (upstream defaul
   const a = await component('ar5-A'), b = await component('ar5-B', { rpc: true });
   try {
     await latched(b);
-    await b.busy('interactive'); await b.settled();
+    await userTurn(b); await b.settled();
     assert.equal(info(b).stopped, true);
     assert.equal((await wire(a, b, message('flag off'))).status, 'stopped');
   } finally { await b.close(); await a.close(); }
+});
+
+test('a new incarnation clears the "peers paused" footer together with the latch', async () => {
+  const statuses = [];
+  const configure = ctx => { ctx.ui.setStatus = (key, value) => { if (key === 'cross-session') statuses.push(value); }; };
+  const b = await component('ar6-B', { autoResume: true, rpc: true, configure });
+  try {
+    await latched(b);
+    assert.equal(statuses.at(-1), 'peers paused');
+    await b.emit('session_start');
+    await until(() => info(b)?.stopped === false, 'new incarnation reopened the latch');
+    assert.equal(statuses.at(-1), undefined, 'footer no longer claims peers are paused');
+  } finally { await b.close(); }
+});
+
+test('real SDK: a notification-triggered run after a handled user input does not auto-resume', { timeout: 20000 }, async () => {
+  let fixture;
+  const extra = pi => { fixture = pi; pi.on('input', e => e.text === 'HANDLED_BY_EXTENSION' ? { action: 'handled' } : undefined); };
+  const a = await make('ar7-A'), b = await make('ar7-B', { autoResume: true, extra });
+  const gate = hold(); b.setGate(gate); let prompt;
+  try {
+    prompt = b.session.prompt('USER_BEFORE_ABORT', { source: 'interactive' });
+    await until(() => b.calls.length === 1);
+    await b.session.abort(); gate.release(); await prompt;
+    await assert.rejects(send(a, b, 'during the latch'), e => e.code === 'stopped');
+    await b.session.prompt('HANDLED_BY_EXTENSION', { source: 'interactive' });
+    assert.equal(b.calls.length, 1, 'handled input starts no run');
+    fixture.sendMessage({ customType: 'fixture-notify', content: 'background job finished', display: true }, { triggerTurn: true });
+    await until(() => b.calls.length === 2 && b.session.isIdle, 'notification run settled');
+    assert.ok(b.calls[1].completed);
+    await assert.rejects(send(a, b, 'after the notification run'), e => e.code === 'stopped', 'a notification run is not the local user');
+    await b.session.prompt('USER_CLEAN_TURN', { source: 'interactive' });
+    assert.equal(b.calls.length, 3);
+    assert.equal((await send(a, b, 'FRESH_AFTER_USER_TURN')).details.status !== 'stopped', true);
+    await until(() => b.calls.length === 4 && b.session.isIdle, 'fresh peer message delivered');
+    assert.match(JSON.stringify(b.calls[3].messages), /FRESH_AFTER_USER_TURN/);
+    assert.ok(!JSON.stringify(b.calls[3].messages).includes('during the latch'), 'dropped messages never replay');
+    assert.deepEqual(a.errors, []); assert.deepEqual(b.errors, []);
+  } finally { gate.release(); await prompt?.catch(() => {}); await b.close(); await a.close(); }
 });
