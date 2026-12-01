@@ -369,7 +369,7 @@ I/O patch 在首个产品 loader/jiti 评估前安装并 syncBuiltinESMExports�
 
 ## 8. pi 1.7 适配批次（2.5.1）
 
-基线 `9a24019`（2.5.0，未发布）。**不再支持 pi 0.84**：devDependencies 与 CI 只针对 pi 1.7.x；README 写明需要 pi ≥1.7。
+基线 `9a24019`（npm 上的 2.5.0）。**不再支持 pi 0.84**：devDependencies 与 CI 只针对 pi 1.7.x；README 写明需要 pi ≥1.7。
 
 - **turn 状态机抽出**：`lib/turn-state.ts`（`TurnState`）收拢原先散落在扩展里的十余个 turn 变量；`test/turn-state.test.mjs` 为无 SDK 的纯单测。
 - **5s 提交计时器误暂停**：pi 1.x 在 `agent_start` 前先跑 `before_agent_start` hook 和压缩，期间 SDK 已报 busy。计时器到点时若 SDK 仍 busy 就继续等，只有 SDK 已空闲且 run 从未开始才 latch。
