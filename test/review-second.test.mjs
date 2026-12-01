@@ -13,7 +13,7 @@ const originalWrite = fsp.writeFile, originalChmod = fsp.chmod;
 const faults = new Map();
 let publicationFault;
 fsp.writeFile = async (...args) => {
-  for (const [id, fault] of faults) if (String(args[0]).includes('.' + id + '.')) { fault.hits++; throw Error('fixture heartbeat registration write fault'); }
+  for (const [id, fault] of faults) if (String(args[0]).includes('.' + id + '.') && (fault.limit === undefined || fault.hits < fault.limit)) { fault.hits++; throw Error('fixture heartbeat registration write fault'); }
   if (publicationFault && String(args[1]).includes('"name":"scope-publication"')) publicationFault.peer = JSON.parse(args[1]);
   return originalWrite(...args);
 };
@@ -43,14 +43,15 @@ test('second F1 real SDK: heartbeat WRITE cleanup cannot grant peer Agent/send_s
       assert.equal(b.session.isIdle, false); assert.equal(b.calls[0].signal.aborted, false);
       faults.set(b.peer.instanceId, { hits: 0 });
     }
-    await until(() => rows.every(({ b }) => faults.get(b.peer.instanceId).hits === 1 && !fs.existsSync(b.peer.socketPath) && !registrations().some(p => p.instanceId === b.peer.instanceId)), 'actual 30s heartbeat fault and endpoint/registration cleanup', 35000);
+    // One retry, then the inbox closes.
+    await until(() => rows.every(({ b }) => faults.get(b.peer.instanceId).hits === 2 && !fs.existsSync(b.peer.socketPath) && !registrations().some(p => p.instanceId === b.peer.instanceId)), 'actual 30s heartbeat fault and endpoint/registration cleanup', 35000);
     assert.equal(process.listenerCount('beforeExit'), baseline);
     for (const { b, gate } of rows) {
       assert.equal(info(b), undefined, 'RPC listeners removed');
       assert.equal(b.session.isIdle, false); assert.equal(b.calls[0].signal.aborted, false, 'inbox abort is NOT SDK retraction');
       gate.release();
     }
-    await until(() => rows.every(({ b }) => b.calls.length === 2 && b.session.isIdle));
+    await until(() => rows.every(({ b }) => b.calls.length === 2 && b.settled));
     console.log(JSON.stringify({ evidence: 'F1 after HIT heartbeat cleanup', rows: rows.map(({ b, name, count }) => ({ name, hits: faults.get(b.peer.instanceId).hits, executions: count.executions, result: result(b, name), calls: b.calls.length })) }));
     for (const { b, name, count } of rows) {
       assert.equal(count.executions, 0); assert.equal(result(b, name)?.isError, true); assert.ok(JSON.stringify(result(b, name).content).includes(reason));
@@ -61,6 +62,20 @@ test('second F1 real SDK: heartbeat WRITE cleanup cannot grant peer Agent/send_s
     }
     console.log(JSON.stringify({ evidence: 'F1 user positive controls inbox still gone', calls: 8, peerExecutions: [0, 0], userExecutions: [1, 1], errors: [] }));
   } finally { faults.clear(); for (const { b, gate } of rows) { gate.release(); await b.close(); } await a.close(); }
+});
+
+test('real SDK: one transient heartbeat write failure keeps the inbox open', { timeout: 45000 }, async () => {
+  const a = await make('transient-sender'), b = await make('transient-host', { rpc: true });
+  try {
+    faults.set(b.peer.instanceId, { hits: 0, limit: 1 });
+    await until(() => faults.get(b.peer.instanceId).hits === 1, 'actual 30s heartbeat fault', 35000);
+    const failedAt = Date.now();
+    await until(() => registrations().find(p => p.instanceId === b.peer.instanceId)?.updatedAt >= failedAt, 'retried registration write', 5000);
+    assert.ok(fs.existsSync(b.peer.socketPath)); assert.ok(info(b), 'RPC listeners remain');
+    await send(a, b, 'after transient heartbeat failure');
+    await until(() => b.calls.length === 1 && b.settled, 'peer run settled');
+    assert.deepEqual(b.errors, []);
+  } finally { faults.clear(); await b.close(); await a.close(); }
 });
 
 for (const first of ['interactive', 'extension']) test(`second F2 real SDK downstream handled ${first}: next idle input replaces stale source, NOT inbound stop`, async () => {

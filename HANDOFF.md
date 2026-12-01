@@ -366,3 +366,18 @@ I/O patch 在首个产品 loader/jiti 评估前安装并 syncBuiltinESMExports�
 当前 F1/F2 及跨 SDK 测试契约无已知未解决影响；两版当前全 suite/types/CLI smoke 实际通过。但 submitted SDK 工作仍不可撤回；不可观测任意 pre-agent abort、任意 Bash/未知别名、同 UID 对抗、Windows、生产 TUI/Escape、完整 RuntimeHost switch/newSession、真实模型/真实 sessions/peers/平台工具均未验证，不能由这里的新测试替代。scope replacement 的 component 是受控 ctx 重绑，不是实际 RuntimeHost switch。SDK 真实 reload 仍由原测试覆盖。
 
 **Mesh adapter/mapping/spool/双Host bridge 产品没有实现**，accepted 不代表已存储。这是下一批产品工作，不把本批标 checklist 完成。没有 install/联网/依赖升级/commit/push/stash/子代理/真实凭据访问；原报告与历史日志完整保留。
+
+## 8. pi 1.7 适配批次（2.5.1）
+
+基线 `9a24019`（2.5.0，未发布）。**不再支持 pi 0.84**：devDependencies 与 CI 只针对 pi 1.7.x；README 写明需要 pi ≥1.7。
+
+- **turn 状态机抽出**：`lib/turn-state.ts`（`TurnState`）收拢原先散落在扩展里的十余个 turn 变量；`test/turn-state.test.mjs` 为无 SDK 的纯单测。
+- **5s 提交计时器误暂停**：pi 1.x 在 `agent_start` 前先跑 `before_agent_start` hook 和压缩，期间 SDK 已报 busy。计时器到点时若 SDK 仍 busy 就继续等，只有 SDK 已空闲且 run 从未开始才 latch。
+- **handled 输入卡 preflight**：另一个扩展对 `input` 返回 `handled`（或 prompt 校验失败）时没有 run，旧代码会一直视为 busy。现在本地输入 60s 后、且 SDK 空闲时惰性过期（只在需要判断能否接收 peer 时检查）。
+- **插话误暂停**：用户对通知驱动的 run 做 steer/follow-up 时，通知的工具权限照旧撤销，但 turn 来源仍算已知，干净结束不再 latch。
+- **SDK 新字段**：`before_agent_start.messageType === "custom"` 时不把挂起的用户输入记到这个 run 上；`agent_settled.aborted` 计入 outcome（覆盖 signal 消失后的 abort，比如 `agent_before_settle` 阶段）。
+- **性能与健壮性**：goal 归属查询从每次全量扫描 journal 改为增量索引（journal 被替换时重建；300 轮随机 journal 与全扫描结果逐一比对一致）；`list_pi` 的 git 查询按 cwd 去重；`@` 补全在 2s 内复用一次发现结果；心跳写失败先重试一次，再失败才关闭 inbox，并通过 UI 通知用户。
+- **打包**：npm 包只含 `extensions`、`lib`、README、HANDOFF、LICENSE（37 个文件 → 10 个）。
+- **CI**：`.github/workflows/ci.yml`，ubuntu、node 22/24，依次跑 typecheck、全量测试（经 `test/run-clean.sh`）、smoke，另有一个打包内容检查任务。
+
+验证（最终代码）：macOS node 24 + pi 1.7.0，以及 Linux 容器（Debian）node 22.23.5 / 24.23.0，均为 typecheck ok、**135/135**、smoke PASS。新增的 SDK 测试（慢 hook、handled 输入、steer、补全缓存）在基线代码上均为红。

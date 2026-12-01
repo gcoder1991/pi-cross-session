@@ -24,7 +24,7 @@ pi -e npm:pi-cross-session
 
 ## Usage
 
-Each independent Host session registers itself and listens on a private IPC endpoint. Before registration, the extension queries the child-local Mesh runtime identity contract; a frozen `managed: true` reply disables registration and discovery for that extension instance, without affecting other Sessions in the same PID. Older/foreign runtimes without that contract cannot be identified automatically. Node **>=22.19.0** is required.
+Each independent Host session registers itself and listens on a private IPC endpoint. Requires pi **1.7** or newer. Before registration, the extension queries the child-local Mesh runtime identity contract; a frozen `managed: true` reply disables registration and discovery for that extension instance, without affecting other Sessions in the same PID. Older/foreign runtimes without that contract cannot be identified automatically. Node **>=22.19.0** is required.
 
 | Entry point | Kind | What it does |
 |---|---|---|
@@ -35,6 +35,7 @@ Each independent Host session registers itself and listens on a private IPC endp
 | `--cross-session-inbound=accept\|refuse` | flag | Control inbound messages (default `accept`; invalid values fall back to `refuse`) |
 | `/cross-session-status` | command | Bounded local queue/submission/drop diagnostics and remaining budget |
 | `/cross-session-resume` | command | Explicit local-user reopening after observed cancellation; never replays dropped messages or refills budget |
+| `--cross-session-auto-resume` | flag | Also reopen after the local user's next cleanly settled turn (default **off**; see below) |
 | `--cross-session-rpc` | flag | Enable trusted Host-only EventBus send/info/received contracts (default **off**) |
 | `--cross-session-guard` | flag | Block direct task-creation/platform tools (`subagent`, `Agent`, `steer`/`send`, user messaging, tool/config changes) in live peer-driven turns (default **off**; pass the flag to restore blocking. `mesh`, `mesh_control grow` and `peer_goal` fences, and all cancelled/unknown-turn blocks, always apply) |
 
@@ -42,9 +43,9 @@ Just talk to Pi: *"tell the backend session the order API moved to /v2"* — the
 
 Pi may also send a concrete finding, decision, question, or status when another independent session needs it mid-task. It should not send routine progress, guess an uncertain recipient, or delegate work it can handle itself.
 
-On the receiving side, safe idle messages are synchronously submitted to the SDK and may start a turn. **Busy messages stay in a bounded extension-memory queue, never the SDK steering queue.** One message is submitted after an observed assistant terminal `stop` and non-cancelled, source/signal-confirmed `agent_settled` gate. Errors revoke success evidence: retry-backoff cancellation or an unknown terminal outcome latches/drops rather than treating a stale non-aborted signal as success. This intentionally no longer steers between tools of the current turn: SDK abort can retain such queued custom steering messages. Unknown/preflight states without a confirmed active signal and turn source refuse admission rather than guessing.
+On the receiving side, safe idle messages are synchronously submitted to the SDK and may start a turn. **Busy messages stay in a bounded extension-memory queue, never the SDK steering queue.** One message is submitted after an observed assistant terminal `stop` and non-cancelled, source/signal-confirmed `agent_settled` gate. Errors revoke success evidence: retry-backoff cancellation or an unknown terminal outcome latches/drops rather than treating a stale non-aborted signal as success. This intentionally no longer steers between tools of the current turn: SDK abort can retain such queued custom steering messages. Unknown/preflight states without a confirmed active signal and turn source refuse admission rather than guessing. A local input that never starts a run (another extension handled it, or the prompt failed validation) stops holding peers as busy after 60s. A submitted peer message whose run is still being prepared (`before_agent_start` hooks and compaction run first) is not treated as failed while the SDK reports busy.
 
-An observed abort (including unknown/internal abort) latches reception closed and drops all not-yet-submitted messages. Only the local `/cross-session-resume` command reopens it; peer text and ordinary prompts cannot. With the opt-in flag `--cross-session-auto-resume`, the local user's next turn that settles cleanly (interactive or rpc input, terminal `stop`, not cancelled) also reopens it; peer text, notification turns, extension turns and failed turns still cannot, dropped messages still never replay, and the budget is not refilled. While closed, the footer shows `peers paused`. A new genuine user turn can still use its own tools without reopening inbound peers; old cancelled/peer/unknown continuations stay restricted. Submitted work is not retractable by this extension. Messages render as a single folded line; `Ctrl+O` expands.
+An observed abort (including unknown/internal abort) latches reception closed and drops all not-yet-submitted messages. Only the local `/cross-session-resume` command reopens it; peer text and ordinary prompts cannot. With the opt-in flag `--cross-session-auto-resume`, the local user's next turn that settles cleanly (interactive or rpc input, terminal `stop`, not cancelled) also reopens it; peer text, notification turns, extension turns and failed turns still cannot, dropped messages still never replay, and the budget is not refilled. While closed, the footer shows `peers paused`. Steering or following up a running turn is not a cancellation; an abort reported by `agent_settled.aborted` is. If the registration heartbeat cannot be written twice in a row, the inbox closes and the footer reports it; reload to reconnect. A new genuine user turn can still use its own tools without reopening inbound peers; old cancelled/peer/unknown continuations stay restricted. Submitted work is not retractable by this extension. Messages render as a single folded line; `Ctrl+O` expands.
 
 ```
 › Message from @frontend: API 升版通知 (Ctrl+O to expand)
@@ -150,12 +151,14 @@ The SDK API returns `void`; asynchronous `send_message` errors remain on the SDK
 ## Development
 
 ```bash
-# Use the existing installation tree; these commands do not install dependencies.
+npm ci                       # devDependencies: pi 1.x
 ./test/run-clean.sh test
 ./test/run-clean.sh run typecheck
 ./test/run-clean.sh run smoke
 # Override CROSS_TEST_NODE with an explicit Node >=22.19 path on other machines.
 ```
+
+Tests and design docs live in the repository, not in the npm package.
 
 The wrapper starts the fixed installation's npm-cli under `env -i` and preloads the standalone sandbox **in the npm parent**. HOME/agentDir/XDG/cache/tmp are private, notifier/network are disabled, and Node/Pi descendants inherit a network-only guard without losing fixture arguments. Do not bypass it with an unguarded npm/npx/global Pi invocation. Tests distinguish stubbed extension-context components, real SDK/local-provider + Unix IPC, and two actual OS processes. Smoke uses this repo's CLI, checks a real registered endpoint, ends stdin, requires normal exit0, and checks cleanup; it does not claim mutual communication or a real model.
 

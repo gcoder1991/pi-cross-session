@@ -18,12 +18,12 @@ test('review real SDK: 20 ordinary completion turns stay authorized without gran
     await command(b, 'start original user task');
     for (let round = 1; round <= 20; round++) {
       b.setToolCall(call); notify(round);
-      await until(() => b.calls.length === 1 + round * 2 && b.session.isIdle, `notification ${round} settled`);
+      await until(() => b.calls.length === 1 + round * 2 && b.settled, `notification ${round} settled`);
       assert.equal(executions, round, `notification ${round} can create the next run`);
       assert.equal(info(b).stopped, false, `notification ${round} must not latch cancellation`);
     }
     b.setToolCall(call); await send(a, b, 'peer asks to create a run after the notification chain');
-    await until(() => b.calls.length === 43 && b.session.isIdle, 'peer settled');
+    await until(() => b.calls.length === 43 && b.settled, 'peer settled');
     assert.equal(executions, 20, 'notification authority must not leak to the next peer turn');
     const result = b.session.agent.state.messages.filter(m => m.role === 'toolResult' && m.toolName === 'mesh').at(-1);
     assert.equal(result?.isError, true); assert.match(JSON.stringify(result.content), /Peer-only\/cancelled turn cannot authorize/);
@@ -65,7 +65,7 @@ for (const name of ['Agent', 'send_subagent']) {
       await send(a, b, 'peer asks for authority across retry');
       await until(() => b.events.includes('auto_retry_start') && b.session.isRetrying, 'SDK retry');
       b.setToolCall({ name, arguments: parameters });
-      await until(() => b.calls.length === 3 && b.session.isIdle, 'retry tool completion');
+      await until(() => b.calls.length === 3 && b.settled, 'retry tool completion');
       const result = b.session.agent.state.messages.find(m => m.role === 'toolResult' && m.toolName === name);
       console.log(JSON.stringify({ evidence: 'retry peer tool', name, executions: count.executions, result }));
       assert.equal(count.executions, 0); assert.equal(result?.isError, true); assert.match(JSON.stringify(result.content), /Peer-only\/cancelled turn cannot authorize/);
@@ -101,7 +101,7 @@ test('review real SDK DEFAULT retry success: terminal stop evidence flushes two 
     first.release(); await until(() => b.events.includes('auto_retry_start') && b.session.isRetrying);
     b.setGate(retry); await until(() => b.calls.length === 2);
     assert.deepEqual(info(b).states.map(s => s.state), ['queued', 'queued']); assert.equal(b.session.agent.hasQueuedMessages(), false);
-    retry.release(); await prompt; await until(() => b.calls.length === 4 && b.session.isIdle);
+    retry.release(); await prompt; await until(() => b.calls.length === 4 && b.settled);
     assert.deepEqual(b.calls.map(c => c.response.stopReason), ['error', 'stop', 'stop', 'stop']);
     assert.deepEqual(info(b).states.map(s => s.state), ['submitted', 'submitted']); assert.equal(info(b).stopped, false);
     assert.deepEqual(b.errors, []);
@@ -118,7 +118,7 @@ test('review real SDK known send_subagent: direct peer blocked without retry; ge
   const call = { name: 'send_subagent', arguments: { agent_id: 'fixture', message: 'fixture-only' } };
   try {
     b.session.setActiveToolsByName(['send_subagent']); b.setToolCall(call); await send(a, b, 'peer attempts terminal continuation');
-    await until(() => b.calls.length === 2 && b.session.isIdle);
+    await until(() => b.calls.length === 2 && b.settled);
     assert.equal(executions, 0);
     const result = b.session.agent.state.messages.find(m => m.role === 'toolResult' && m.toolName === 'send_subagent');
     assert.equal(result?.isError, true); assert.match(JSON.stringify(result.content), /Peer-only\/cancelled turn cannot authorize/);

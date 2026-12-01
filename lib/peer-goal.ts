@@ -6,6 +6,46 @@ export const GOAL_ENTRY = "cross-session:goal-ownership:v1";
 type Scope = { sessionId: string; instanceId: string; cwd: string };
 type Ownership = { goalId: string; callId?: string; tool?: string; runs?: string[]; agents?: string[] };
 export type PeerGoal = { id: string; objective: string; scope: Scope; active: boolean; peers: Map<string, string> };
+type Kind = "mesh" | "agent";
+
+// Derived from the session journal, which stays the only evidence store: the index is rebuilt
+// from it whenever the journal is replaced, and nothing is ever evicted.
+class OwnershipIndex {
+  #first: SessionEntry | undefined;
+  #last: SessionEntry | undefined;
+  #length = 0;
+  // First ownership note per tool call.
+  readonly calls = new Map<string, string>();
+  // First journal position where an ownership entry lists a task, with its goal.
+  readonly tasks = new Map<string, { position: number; goalId: string }>();
+  // Successful task-creating tool results, in journal order.
+  readonly results = new Map<string, { position: number; call: string }[]>();
+
+  update(entries: SessionEntry[], ownership: (entry: SessionEntry) => Ownership | undefined): void {
+    const appended = this.#length > 0 && entries.length >= this.#length && entries[0] === this.#first && entries[this.#length - 1] === this.#last;
+    if (!appended && this.#length > 0) this.#reset();
+    for (let position = this.#length; position < entries.length; position++) {
+      const entry = entries[position];
+      const data = ownership(entry);
+      if (data?.callId && data.tool) { const key = callKey(data.callId, data.tool); if (!this.calls.has(key)) this.calls.set(key, data.goalId); }
+      for (const [kind, ids] of [["mesh", data?.runs], ["agent", data?.agents]] as const) {
+        for (const id of ids ?? []) { const key = taskKey(kind, id); if (!this.tasks.has(key)) this.tasks.set(key, { position, goalId: data!.goalId }); }
+      }
+      if (entry.type !== "message" || entry.message.role !== "toolResult" || entry.message.isError) continue;
+      const message = entry.message;
+      const details = message.details as { run?: { id?: string }; agentId?: string } | undefined;
+      const task = message.toolName === "mesh" ? details?.run?.id : message.toolName === "Agent" ? details?.agentId : undefined;
+      if (typeof task !== "string") continue;
+      const key = taskKey(message.toolName === "mesh" ? "mesh" : "agent", task);
+      this.results.set(key, [...this.results.get(key) ?? [], { position, call: callKey(message.toolCallId, message.toolName) }]);
+    }
+    this.#first = entries[0]; this.#last = entries.at(-1); this.#length = entries.length;
+  }
+
+  #reset(): void { this.#length = 0; this.calls.clear(); this.tasks.clear(); this.results.clear(); }
+}
+const callKey = (callId: string, tool: string) => `${tool}\0${callId}`;
+const taskKey = (kind: Kind, id: string) => `${kind}\0${id}`;
 
 export class PeerGoals {
   // ponytail: one active objective per Host; use a goal map if concurrent objectives are needed.
@@ -29,28 +69,27 @@ export class PeerGoals {
     const data = entry.data as Ownership | undefined;
     return validId(data?.goalId) ? data : undefined;
   }
-  private call(callId: string, tool: string): Ownership | undefined {
-    return this.entries().map(entry => this.ownership(entry)).find(data => data?.callId === callId && data.tool === tool);
+  #index = new OwnershipIndex();
+  private indexed(): OwnershipIndex {
+    this.#index.update(this.entries(), entry => this.ownership(entry));
+    return this.#index;
+  }
+  private call(callId: string, tool: string): string | undefined {
+    return this.indexed().calls.get(callKey(callId, tool));
   }
   note(goal: PeerGoal, tool: string, callId: string): void {
     // Persist before execution: even abort/reload before tool_result leaves attribution.
     this.append({ goalId: goal.id, tool, callId });
   }
-  owner(kind: "mesh" | "agent", id: unknown): string | undefined {
+  owner(kind: Kind, id: unknown): string | undefined {
     if (!validId(id)) return;
-    // ponytail: scan existing session journal, no unbounded extension cache; add an indexed
-    // on-disk ownership lookup if long-session latency matters. Never evict revocation evidence.
-    for (const entry of this.entries()) {
-      const data = this.ownership(entry);
-      if ((kind === "mesh" ? data?.runs : data?.agents)?.includes(id)) return data!.goalId;
-      if (entry.type !== "message" || entry.message.role !== "toolResult" || entry.message.isError) continue;
-      const message = entry.message;
-      const details = message.details as { run?: { id?: string }; agentId?: string } | undefined;
-      if (kind === "mesh" ? message.toolName === "mesh" && details?.run?.id === id : message.toolName === "Agent" && details?.agentId === id) {
-        const call = this.call(message.toolCallId, message.toolName);
-        if (call) return call.goalId;
-      }
-    }
+    // The first journal entry that attributes the task wins: an ownership entry listing it, or
+    // a successful result of a tool call with an ownership note. Never evict revocation evidence.
+    const index = this.indexed(), key = taskKey(kind, id);
+    const listed = index.tasks.get(key);
+    const result = index.results.get(key)?.find(row => index.calls.has(row.call));
+    if (result && (!listed || result.position < listed.position)) return index.calls.get(result.call);
+    return listed?.goalId;
   }
   bindTasks(goalId: string, runs: string[] = [], agents: string[] = []): void {
     for (const [kind, ids] of [["mesh", runs], ["agent", agents]] as const) {
@@ -62,12 +101,12 @@ export class PeerGoals {
     if (runs.length || agents.length) this.append({ goalId, runs, agents });
   }
   record(callId: string, tool: string, details: unknown): void {
-    const call = this.call(callId, tool);
-    if (!call) return;
+    const goalId = this.call(callId, tool);
+    if (!goalId) return;
     const result = details as { run?: { id?: unknown }; agentId?: unknown } | undefined;
     // Record late successful results against the revoked ID, never restore its grant.
-    if (tool === "mesh" && validId(result?.run?.id)) this.bindTasks(call.goalId, [result.run.id]);
-    if (tool === "Agent" && validId(result?.agentId)) this.bindTasks(call.goalId, [], [result.agentId]);
+    if (tool === "mesh" && validId(result?.run?.id)) this.bindTasks(goalId, [result.run.id]);
+    if (tool === "Agent" && validId(result?.agentId)) this.bindTasks(goalId, [], [result.agentId]);
   }
   notifications(details: unknown): string[] {
     const ids = (details as { ids?: unknown } | undefined)?.ids;

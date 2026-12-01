@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: node ${{ matrix.node }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: Versions
+        run: node -p "'node ' + process.version + ', pi ' + JSON.parse(require('fs').readFileSync('node_modules/@earendil-works/pi-coding-agent/package.json', 'utf8')).version"
+      # The wrapper isolates HOME, agent dir and temp, and denies network access.
+      - run: ./test/run-clean.sh run typecheck
+      - run: ./test/run-clean.sh test
+      - run: ./test/run-clean.sh run smoke
+
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Package contents
+        run: |
+          npm pack --dry-run --json > pack.json
+          node -e '
+            const [pack] = require("./pack.json");
+            const files = pack.files.map(f => f.path);
+            console.log(files.join("\n"));
+            const leaked = files.filter(f => /^(test|docs|node_modules)\//.test(f));
+            if (leaked.length) { console.error("unexpected files:", leaked); process.exit(1); }
+            for (const need of ["extensions/cross-session.ts", "lib/turn-state.ts", "README.md", "LICENSE"]) {
+              if (!files.includes(need)) { console.error("missing", need); process.exit(1); }
+            }'

@@ -23,7 +23,7 @@ test('real SDK/IPC: a locally bound goal drives 20 peer task rounds, then explic
     for (let round = 1; round <= 20; round++) {
       host.setToolCall({ name: 'mesh', arguments: { action: 'run' } });
       assert.equal((await sendGoal(goalId, `Proceed with original goal phase ${round}`)).details.status, 'submitted');
-      await until(() => host.calls.length === 4 + round * 2 && host.session.isIdle);
+      await until(() => host.calls.length === 4 + round * 2 && host.settled);
       assert.equal(executions, round, `peer phase ${round}`); assert.equal(info(host).stopped, false);
     }
     const state = await tool(host, 'peer_goal').execute('fixture-status', { action: 'status' }, undefined, undefined, host.session.extensionRunner.createContext());
@@ -32,7 +32,7 @@ test('real SDK/IPC: a locally bound goal drives 20 peer task rounds, then explic
     assert.equal(info(host).remainingBudget, 256, 'scoped inbound messages have no lifetime round quota');
     host.setToolCall({ name: 'peer_goal', arguments: { action: 'complete', goalId } });
     await sendGoal(goalId, 'Verification is complete; close the original goal');
-    await until(() => host.calls.length === 46 && host.session.isIdle);
+    await until(() => host.calls.length === 46 && host.settled);
     const end = host.session.agent.state.messages.filter(m => m.role === 'toolResult' && m.toolName === 'peer_goal').at(-1);
     assert.equal(end.isError, false); assert.equal(end.details.goalId, null);
     await assert.rejects(sendGoal(goalId, 'late goal continuation'), /goal_not_authorized/);
@@ -41,7 +41,7 @@ test('real SDK/IPC: a locally bound goal drives 20 peer task rounds, then explic
     await command(host, 'A fresh user turn after reload');
     host.setToolCall({ name: 'mesh', arguments: { action: 'run' } });
     await host.session.sendCustomMessage({ customType: 'subagent-notification', content: 'Old goal completion after actual SDK reload', display: true, details: { ids: ['mesh:sdk-goal-run-1:1:1'] } }, { triggerTurn: true, deliverAs: 'followUp' });
-    await until(() => host.calls.length === 49 && host.session.isIdle);
+    await until(() => host.calls.length === 49 && host.settled);
     assert.equal(executions, 20, 'actual SDK reload must not launder old goal completions');
     assert.equal(host.session.agent.state.messages.filter(m => m.role === 'toolResult' && m.toolName === 'mesh').at(-1).isError, true);
     assert.deepEqual(host.errors, []); assert.deepEqual(worker.errors, []);

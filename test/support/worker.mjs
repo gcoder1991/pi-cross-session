@@ -9,7 +9,7 @@ process.on('message', async command => {
       const receipt = await tool(x, 'send_pi_message').execute('fixture-send', { target: command.target, message: command.text });
       process.send({ type: 'sent', details: receipt.details });
     } else if (command.type === 'inspect') {
-      await until(() => x.calls.length === 1 && x.session.isIdle);
+      await until(() => x.calls.length === 1 && x.settled);
       process.send({ type: 'evidence', pid: process.pid, calls: x.calls, entries: x.session.sessionManager.getEntries(), errors: x.errors });
     } else if (command.type === 'close') {
       await x.close(); process.disconnect();

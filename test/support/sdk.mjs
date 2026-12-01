@@ -6,7 +6,8 @@ import { createHash, randomUUID } from 'node:crypto';
 export const repo = fileURLToPath(new URL('../../', import.meta.url));
 const sdkRoot = path.join(repo, 'node_modules/@earendil-works/pi-coding-agent');
 export const sdk = await import(`${sdkRoot}/dist/index.js`);
-const { createAssistantMessageEventStream } = await import(`${sdkRoot}/node_modules/@earendil-works/pi-ai/dist/index.js`);
+const piAi = path.join(repo, 'node_modules/@earendil-works/pi-ai');
+const { createAssistantMessageEventStream } = await import(`${piAi}/dist/index.js`);
 const { emitSessionShutdownEvent } = await import(`${sdkRoot}/dist/core/extensions/runner.js`);
 export const { createEventBus } = await import(`${sdkRoot}/dist/core/event-bus.js`);
 export const agentDir = process.env.PI_CODING_AGENT_DIR;
@@ -60,6 +61,9 @@ export async function make(name, { inbound = 'accept', rpc = false, guard = fals
   assert.equal(!!peer, !managed);
   let closed = false;
   return {
+    // The SDK reports isIdle before agent_settled handlers finish and defers prompt() issued in
+    // that window; wait for the settled event itself, not only isIdle.
+    get settled() { return session.isIdle && events.lastIndexOf('agent_settled') > events.lastIndexOf('agent_start'); },
     name, session, loader, bus, peer, calls, errors, events, setGate: gate => nextGate = gate, setToolCall: call => nextToolCall = call, setError: error => nextError = error,
     async close() { if (closed) return; closed = true; await session.abort(); await emitSessionShutdownEvent(session.extensionRunner, { type: 'session_shutdown', reason: 'quit' }); session.dispose(); assert.ok(!peer || !fs.existsSync(peer.socketPath)); assert.ok(!peer || !registrations().some(p => p.instanceId === peer.instanceId)); },
   };

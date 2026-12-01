@@ -41,7 +41,7 @@ test('real SDK/IPC: Host RPC exact identities, single reply/duplicate, bridge ha
     off();
     const noHandler = await requestRpc(a.bus, RPC_SEND, { ...bridge, requestId: randomUUID(), messageId: randomUUID(), text: bridge.text + ' ' }); assert.equal(noHandler.code, 'no_handler'); assert.equal(b.calls.length, 0);
     const plain = await requestRpc(a.bus, RPC_SEND, base); assert.equal(plain.receipt.status, 'submitted');
-    await until(() => b.calls.length === 1 && b.session.isIdle); assert.ok(b.calls[0].completed);
+    await until(() => b.calls.length === 1 && b.settled); assert.ok(b.calls[0].completed);
     assert.deepEqual(a.errors, []); assert.deepEqual(b.errors, []);
   } finally { await b.close(); await a.close(); }
 });
@@ -107,12 +107,9 @@ test('component: invalidated SDK runtime during RPC cleanup cannot leak an unhan
     const request = { version: 1, requestId: randomUUID(), local: info(a).local, remoteInstanceId: b.peer.instanceId, messageId: randomUUID(), text: 'shutdown in flight' };
     const start = performance.now();
     const waiting = requestRpc(a.bus, RPC_SEND, request, 50);
-    // 0.83's raw bus can still publish the shutdown receipt; 0.84's stale
-    // facade cannot. Neither outcome may claim successful remote admission.
-    const checked = waiting.then(receipt => {
-      assert.deepEqual(receipt, { version: 1, requestId: request.requestId, local: request.local, ok: false, code: 'receipt_unknown', state: 'receipt_unknown', retryable: false, next: 'Local shutdown/timeout; query remote status, never auto-retry' });
-      return 'correlated structured receipt_unknown';
-    }, error => {
+    // The invalidated runtime's stale bus facade cannot publish the shutdown receipt; the
+    // waiter must reject boundedly and never claim successful remote admission.
+    const checked = waiting.then(receipt => assert.fail(`unexpected receipt ${JSON.stringify(receipt)}`), error => {
       assert.equal(error.code, 'receipt_unknown'); assert.equal(error.state, 'receipt_unknown'); assert.equal(error.retryable, false);
       assert.match(error.message, /^receipt_unknown: missing listener or timeout;/);
       assert.equal(error.next, 'Inspect receiver /cross-session-status or same-incarnation wire status; never auto-retry');
@@ -124,6 +121,6 @@ test('component: invalidated SDK runtime during RPC cleanup cannot leak an unhan
     assert.equal(b.calls.length, 0); assert.equal(info(a), undefined);
     assert.ok(!fs.existsSync(a.peer.socketPath)); assert.ok(!registrations().some(p => p.instanceId === a.peer.instanceId));
     assert.equal((await wire(undefined, b, null)).status, 'ready');
-    console.log(JSON.stringify({ evidence: 'cross-SDK shutdown RPC contract', outcome, elapsed, remoteInjections: b.calls.length, cleanup: true }));
+    assert.equal(outcome, 'bounded missing-reply rejection');
   } finally { await b.close(); await a.close(); }
 });

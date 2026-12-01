@@ -25,7 +25,7 @@ test('two OS processes: actual SDK/local provider, mutual Unix sends/history/res
     assert.ok(!fs.existsSync(A.peer.socketPath)); assert.ok(fs.existsSync(B.peer.socketPath), 'independent process resources');
     b.child.send({ type: 'eof' }); assert.deepEqual(await b.exited, { code: 0, signal: null });
     for (const p of [A.peer, B.peer]) { assert.ok(!fs.existsSync(p.socketPath)); assert.ok(!registrations().some(r => r.instanceId === p.instanceId)); }
-    console.log(JSON.stringify({ evidence: 'two OS processes/SDK 0.84.4/Unix IPC', pids: [A.pid, B.pid], calls: 2, responses: 2, normalExits: 2, cleanup: true }));
+    console.log(JSON.stringify({ evidence: 'two OS processes/real SDK/Unix IPC', pids: [A.pid, B.pid], calls: 2, responses: 2, normalExits: 2, cleanup: true }));
   } finally { for (const x of [a, b]) if (x.child.exitCode === null) { x.child.kill('SIGKILL'); await x.exited; } }
 });
 

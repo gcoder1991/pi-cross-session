@@ -106,13 +106,13 @@ test('real SDK: a notification-triggered run after a handled user input does not
     await b.session.prompt('HANDLED_BY_EXTENSION', { source: 'interactive' });
     assert.equal(b.calls.length, 1, 'handled input starts no run');
     fixture.sendMessage({ customType: 'fixture-notify', content: 'background job finished', display: true }, { triggerTurn: true });
-    await until(() => b.calls.length === 2 && b.session.isIdle, 'notification run settled');
+    await until(() => b.calls.length === 2 && b.settled, 'notification run settled');
     assert.ok(b.calls[1].completed);
     await assert.rejects(send(a, b, 'after the notification run'), e => e.code === 'stopped', 'a notification run is not the local user');
     await b.session.prompt('USER_CLEAN_TURN', { source: 'interactive' });
     assert.equal(b.calls.length, 3);
     assert.equal((await send(a, b, 'FRESH_AFTER_USER_TURN')).details.status !== 'stopped', true);
-    await until(() => b.calls.length === 4 && b.session.isIdle, 'fresh peer message delivered');
+    await until(() => b.calls.length === 4 && b.settled, 'fresh peer message delivered');
     assert.match(JSON.stringify(b.calls[3].messages), /FRESH_AFTER_USER_TURN/);
     assert.ok(!JSON.stringify(b.calls[3].messages).includes('during the latch'), 'dropped messages never replay');
     assert.deepEqual(a.errors, []); assert.deepEqual(b.errors, []);
