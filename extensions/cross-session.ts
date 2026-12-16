@@ -1276,7 +1276,8 @@ export default function (pi: ExtensionAPI) {
     if (!observes(ctx)) return;
     const local = event.source === "interactive" || event.source === "rpc";
     if (local) continuations.revoke();
-    turn.input(local, ctx.isIdle() && !ctx.signal, Date.now());
+    // Explicit match: unknown future InputSources stay untrusted.
+    turn.input(local, ctx.isIdle() && !ctx.signal, Date.now(), event.source === "extension");
   });
   pi.on("before_agent_start", (event, ctx) => { if (observes(ctx)) turn.beforeAgentStart(event.messageType); });
   pi.on("agent_start", async (_event, ctx) => {
@@ -1362,7 +1363,7 @@ export default function (pi: ExtensionAPI) {
     }
     if (!turn.peer?.goalId && !turn.notificationGoals.length) {
       if (event.toolName === "mesh" && provenance === "mesh" && live && continuations.allow(event.toolCallId, event.input, continuationScope(ctx))) return allow();
-      // Unscoped same-process completion notifications retain their existing authority.
+      // Unscoped same-process completion notifications and idle extension input retain their existing authority.
       if (turn.notification && live) return allow();
     }
     // Explicit known authority-bearing entry points, not a classifier for arbitrary Bash.

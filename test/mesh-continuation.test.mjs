@@ -84,7 +84,7 @@ test('adaptive phases are unbounded by default; optional maxRuns caps stages', a
   } finally { await x.close(); }
 });
 
-for (const reason of ['clone', 'fake-customType', 'cancel-before', 'cancel-after', 'new-user', 'extension-input', 'expired', 'session-start', 'session-shutdown', 'different-session', 'different-cwd']) test(`Mesh continuation rejects ${reason}`, async t => {
+for (const reason of ['clone', 'fake-customType', 'cancel-before', 'cancel-after', 'new-user', 'expired', 'session-start', 'session-shutdown', 'different-session', 'different-cwd']) test(`Mesh continuation rejects ${reason}`, async t => {
   const x = await component('continuation-' + reason);
   try {
     await x.busy(); const p = await issue(x); assert.ok(p); await x.settled();
@@ -94,10 +94,6 @@ for (const reason of ['clone', 'fake-customType', 'cancel-before', 'cancel-after
     if (reason === 'clone') details = structuredClone(details);
     if (reason === 'fake-customType') details = { ...details, authorized: true, customType: 'pi-mesh:continuation:issue:v1' };
     if (reason === 'new-user') { await x.busy(); await x.settled(); }
-    if (reason === 'extension-input') {
-      // No issue without a genuine input, even when an extension copies the request.
-      await x.busy('extension'); assert.equal(await issue(x, 'fake-issue'), undefined); await x.settled();
-    }
     if (reason === 'expired') { const now = Date.now(); t.mock.method(Date, 'now', () => now + 3_600_001); }
     if (reason === 'session-start') await x.emit('session_start');
     if (reason === 'session-shutdown') await x.emit('session_shutdown');
@@ -110,10 +106,24 @@ for (const reason of ['clone', 'fake-customType', 'cancel-before', 'cancel-after
     if (reason === 'different-cwd') x.ctx.cwd += '/other';
     await auto(x, details);
     if (reason === 'cancel-after') x.controller.abort();
-    const cancelled = reason === 'cancel-before' || reason === 'cancel-after' || reason === 'extension-input'; // a latched/errored settle keeps the turn fenced
+    const cancelled = reason === 'cancel-before' || reason === 'cancel-after'; // a latched/errored settle keeps the turn fenced
     assert.equal((await gate(x))?.block === true, cancelled);
     assert.equal(p.claim('next'), false);
   } finally { t.mock.restoreAll(); await x.close(); }
+});
+
+test('Mesh continuation: an extension turn cannot issue a permit and does not revoke an earlier one', async () => {
+  const x = await component('continuation-extension-input');
+  try {
+    await x.busy(); const p = await issue(x); assert.ok(p); await x.settled();
+    const details = { ids: ['mesh:original-run:1:1'] };
+    assert.equal(p.complete(details), true);
+    // No issue without a genuine input, even when an extension copies the request.
+    await x.busy('extension'); assert.equal(await issue(x, 'fake-issue'), undefined); await x.settled();
+    // The extension turn settles safe, so it neither latches nor revokes the user's earlier permit.
+    await auto(x, details);
+    assert.equal((await gate(x))?.block, undefined); assert.equal(p.claim('next'), true); assert.equal(p.claim('next'), false);
+  } finally { await x.close(); }
 });
 
 test('Peer text cannot issue or borrow a completion capability, even with identical notification metadata', async () => {

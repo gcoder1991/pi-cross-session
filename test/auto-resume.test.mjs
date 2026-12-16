@@ -53,6 +53,21 @@ test('auto-resume: extension turns and turns with no input do not reopen the inb
   } finally { await b.close(); await a.close(); }
 });
 
+test('auto-resume: a clean, trusted extension turn still does not reopen the inbox', async () => {
+  const a = await component('ar-ext-A'), b = await component('ar-ext-B', { autoResume: true, rpc: true });
+  try {
+    await latched(b);
+    await b.emit('input', { source: 'interactive' }); // starts no run: clears the cancellation, not `stopped`
+    await b.busy('extension');
+    // The real SDK emits message_start for the prompt message; the stub does not (see userTurn).
+    await b.emit('message_start', { message: { role: 'user', content: [] } });
+    assert.equal(await b.emit('tool_call', { toolName: 'Agent', input: {} }), undefined, 'the turn was trusted, not merely unsafe');
+    await b.settled();
+    assert.equal(info(b).stopped, true, 'a safe extension turn is not the local user');
+    assert.equal((await wire(a, b, message('still closed'))).status, 'stopped');
+  } finally { await b.close(); await a.close(); }
+});
+
 test('auto-resume: a user turn that is aborted or fails keeps the inbox closed', async () => {
   const a = await component('ar4-A'), b = await component('ar4-B', { autoResume: true, rpc: true });
   try {
