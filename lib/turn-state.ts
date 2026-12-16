@@ -27,8 +27,8 @@ export class TurnState<Peer = unknown> {
   // When the pending preflight's input was observed.
   #inputAt: number | undefined;
   #cancelled = false;
-  // Trusted in-process extension notification drives the current logical turn (tool authority;
-  // local input revokes it).
+  // Trusted in-process extension notification, or idle extension input, drives the current
+  // logical turn (tool authority; local input revokes it).
   #notification = false;
   // A notification started or joined this turn: its origin is known even after local input
   // revoked the notification's tool authority.
@@ -85,6 +85,8 @@ export class TurnState<Peer = unknown> {
     this.#cancelled = false; this.#success = false;
     this.#phase = idle ? "idle" : "preflight";
     this.#provenance = "unknown"; this.#source = "unknown"; this.#prompt = undefined; this.#inputAt = undefined;
+    // Self-contained even when a caller restarts without fence(): no trust outlives the incarnation.
+    this.#notification = false; this.#notified = false;
   }
 
   /** Inbound latch: the current turn is cancelled and loses notification trust. */
@@ -99,11 +101,18 @@ export class TurnState<Peer = unknown> {
   /** Our peer message was handed to the SDK and owns the next run. */
   submit(key: string, peer: Peer): void {
     this.#peer = peer; this.#submittedKey = key;
+    // Defense in depth: a peer-submitted turn never carries notification authority, whatever the
+    // expired preflight held (message() already refuses to grant it for peer provenance).
     this.#phase = "preflight"; this.#provenance = "peer"; this.#cancelled = false; this.#success = false; this.#inputAt = undefined; this.#epoch++;
+    this.#notification = false; this.#notified = false;
   }
 
-  /** `input` event at `now`. `local` is interactive or rpc input; `idle` is SDK idle with no signal. */
-  input(local: boolean, idle: boolean, now: number): void {
+  /**
+   * `input` event at `now`. `local` is interactive or rpc input; `idle` is SDK idle with no signal.
+   * `extension` marks input submitted by a trusted in-process extension (`sendUserMessage`): it joins
+   * the notification class only when it starts a new idle turn, and is never the user's turn.
+   */
+  input(local: boolean, idle: boolean, now: number, extension = false): void {
     // New local input fences notification authority, also when it steers a running turn. That
     // turn's origin stays known, so steering it does not make its settle look unsafe.
     if (local) this.#notification = false;
@@ -112,7 +121,14 @@ export class TurnState<Peer = unknown> {
     // overwrite a busy retry/continuation or our own submitted peer preflight.
     if (this.#phase === "busy" || !idle || this.#signal || this.#submittedKey) return;
     this.#source = local ? "user" : "unknown"; this.#provenance = this.#source;
-    this.#cancelled = false; this.#notification = false; this.#notified = false; this.#inputAt = now;
+    // Only local input clears an observed cancellation; a notification run never does, and
+    // extension input must not either, or it would launder the fence it is about to inherit.
+    if (local) this.#cancelled = false;
+    // Idle extension input starts a trusted in-process turn, the same class as a custom-message
+    // notification (tool authority, known origin), never the user's turn. Any other non-local
+    // source stays unknown (fail closed).
+    const trusted = extension && !local && !this.#cancelled;
+    this.#notification = trusted; this.#notified = trusted; this.#inputAt = now;
     this.#phase = "preflight"; this.#epoch++;
   }
 
@@ -122,7 +138,12 @@ export class TurnState<Peer = unknown> {
    */
   beforeAgentStart(messageType: unknown): void {
     if (this.#phase === "idle") { this.#phase = "preflight"; this.#provenance = "unknown"; this.#source = "unknown"; this.#epoch++; }
-    if (this.#phase === "preflight" && messageType === "custom" && this.#provenance === "user") { this.#provenance = "unknown"; this.#source = "unknown"; }
+    // A custom-message run that follows a handled input is not that input's run: it drops the
+    // pending source and its trust, and takes notification authority only from its own message.
+    if (this.#phase === "preflight" && messageType === "custom") {
+      if (this.#provenance === "user") { this.#provenance = "unknown"; this.#source = "unknown"; }
+      this.#notification = false; this.#notified = false;
+    }
   }
 
   /**
@@ -134,7 +155,8 @@ export class TurnState<Peer = unknown> {
   abandon(sdkIdle: boolean, now: number, graceMs: number): boolean {
     if (this.#phase !== "preflight" || this.#inputAt === undefined || this.#submittedKey || this.#signal) return false;
     if (!sdkIdle || now - this.#inputAt < graceMs) return false;
-    this.#phase = "idle"; this.#provenance = "unknown"; this.#source = "unknown"; this.#inputAt = undefined;
+    // The expired preflight's trust must not survive into a later run, which may be a peer submission.
+    this.#phase = "idle"; this.#provenance = "unknown"; this.#source = "unknown"; this.#inputAt = undefined; this.#notification = false; this.#notified = false;
     this.#epoch++;
     return true;
   }
@@ -193,7 +215,7 @@ export class TurnState<Peer = unknown> {
     return { safe, userTurn: safe && this.#provenance === "user" && this.#prompt === "user" };
   }
 
-  /** `agent_settled`: back to idle. Cancellation persists until a new input or submission. */
+  /** `agent_settled`: back to idle. Cancellation persists until new local input or a submission. */
   settle(): number {
     this.#clearSignal();
     this.#phase = "idle"; this.#provenance = "unknown"; this.#submittedKey = undefined;
