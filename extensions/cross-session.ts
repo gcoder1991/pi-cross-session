@@ -558,6 +558,30 @@ export default function (pi: ExtensionAPI) {
     stopped = false;
     showPaused(ctx, false);
   }
+  // A definite provider error fails the turn without pausing the inbox: the turn's queue, goal
+  // and continuation grants are revoked and notification tools stay fenced, but `stopped` is not
+  // set, so an already open inbox stays open and an already paused one stays paused.
+  function failTurn() {
+    turn.fail(); revokeGoal();
+    for (const entry of [...pending]) dropPending(entry.key, "dropped_cancelled");
+  }
+  // SDK evidence: the SDK persists the very `message_end` object right after the extension handlers
+  // and before agent_settled, and it appends a `context_edit` omitting the error entry before every
+  // retry backoff and overflow recovery. The last assistant message on the active branch must be
+  // that same object, still an error, with no later context_edit. Anything else fails closed.
+  function persistedProviderError(ctx: ExtensionContext, message: object): boolean {
+    try {
+      const branch = ctx.sessionManager.getBranch() as { type?: unknown; message?: unknown }[];
+      for (let i = branch.length - 1; i >= 0; i--) {
+        const entry = branch[i];
+        if (entry.type === "context_edit") return false;
+        if (entry.type !== "message" || (entry.message as { role?: unknown } | undefined)?.role !== "assistant") continue;
+        const persisted = entry.message as { stopReason?: unknown } | undefined;
+        return persisted === message && persisted.stopReason === "error";
+      }
+    } catch { /* No readable persisted evidence: fail closed. */ }
+    return false;
+  }
   function submit(details: IncomingDetails, key: string) {
     if (shuttingDown || stopped || !turn.submittable || !currentCtx?.isIdle()) {
       status(key, "dropped", "Safe idle gate changed before SDK submission");
@@ -1298,7 +1322,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("message_end", (event, ctx) => {
     if (!observes(ctx)) return;
     const message = event.message;
-    if (message.role === "assistant" && turn.assistantEnd(message.stopReason)) latch();
+    if (message.role === "assistant" && turn.assistantEnd(message.stopReason, message)) latch();
     const key = turn.submittedKey;
     if (!key) return;
     const details = message.role === "custom" && message.customType === "cross-session" ? message.details as IncomingDetails | undefined : undefined;
@@ -1308,6 +1332,10 @@ export default function (pi: ExtensionAPI) {
     }
     if (message.role === "assistant" && message.stopReason === "error") status(key, "submitted", "SDK assistant error observed; inspect local SDK diagnostics");
   });
+  // An aborted compaction voids the provider-error exemption for the rest of this logical turn.
+  pi.on("session_compact_failed", (event, ctx) => {
+    if (observes(ctx) && event.aborted === true) turn.compactionAborted();
+  });
   pi.on("agent_settled", async (event, ctx) => {
     if (!observes(ctx)) return;
     currentCtx = ctx;
@@ -1315,8 +1343,15 @@ export default function (pi: ExtensionAPI) {
     // Keep that old inbox latch closed without revoking the new turn's plans.
     // Ordinary completion notifications are trusted even without a Mesh permit.
     // `aborted` also covers aborts after the run's signal is gone (agent_before_settle hooks).
-    const { safe, userTurn } = turn.outcome(event.aborted === true);
-    if (!safe) latch(); // Includes error/backoff cancellation and unobserved terminal outcome.
+    const aborted = event.aborted === true;
+    const { safe, userTurn } = turn.outcome(aborted);
+    if (!safe) {
+      const error = turn.providerError(aborted);
+      // A definite, persisted provider error fails the turn without pausing the inbox, as does a
+      // clean run that is unsafe only because it inherited that fence.
+      if (turn.errorFenced(aborted) || (error !== undefined && persistedProviderError(ctx, error))) failTurn();
+      else latch(); // Includes error/backoff cancellation and unobserved terminal outcome.
+    }
     // Peer text cannot enter while stopped. A notification run after a handled input inherits the
     // stale "user" provenance but starts from a custom message, so it is not a user turn.
     else if (stopped && userTurn && pi.getFlag("cross-session-auto-resume") === true && !shuttingDown) reopen(ctx);

@@ -43,7 +43,7 @@ export async function make(name, { inbound = 'accept', rpc = false, guard = fals
       return stream;
     },
   });
-  const settings = SettingsManager.inMemory({ compaction: { enabled: false }, ...(retry ? {} : { retry: { enabled: false } }) });
+  const settings = SettingsManager.inMemory({ compaction: { enabled: false }, ...(retry === true ? {} : retry ? { retry } : { retry: { enabled: false } }) });
   const bus = createEventBus();
   if (managed) bus.on('pi-mesh:runtime:identity:query', q => q.reply(Object.freeze({ version: 1, managed: true, agentId: name })));
   const loader = new DefaultResourceLoader({ cwd, agentDir, eventBus: bus, settingsManager: settings, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true, systemPrompt: 'Offline fixture. No external tools.', additionalExtensionPaths: [path.join(repo, 'extensions/cross-session.ts')], extensionFactories: extra ? [{ name: 'fixture', factory: extra }] : [] });

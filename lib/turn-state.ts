@@ -40,13 +40,19 @@ export class TurnState<Peer = unknown> {
   #peer: Peer | undefined;
   #notificationGoals: string[] = [];
   #epoch = 0;
+  // The assistant `message_end` object from the latest low-level run that ended in "error".
+  #error: object | undefined;
+  // The turn is fenced by a provider error, not an observed cancellation; only a local user turn lifts it.
+  #errorFence = false;
+  // An aborted compaction was observed in this logical turn.
+  #compactAborted = false;
 
   /** `onAbort` runs when the signal of the current low-level run aborts. */
   constructor(private readonly onAbort: () => void) {}
 
   get phase(): Phase { return this.#phase; }
   get provenance(): Provenance { return this.#provenance; }
-  /** Observed cancellation or unknown terminal outcome; peer text never clears it. */
+  /** Observed cancellation, unknown terminal outcome or provider-error fence; peer turns never lift a provider-error fence (see settle). */
   get cancelled(): boolean { return this.#cancelled; }
   get notification(): boolean { return this.#notification; }
   get signal(): AbortSignal | undefined { return this.#signal; }
@@ -62,8 +68,8 @@ export class TurnState<Peer = unknown> {
   get live(): boolean { return this.#phase === "busy" && !!this.#signal && !this.#signal.aborted; }
   /** No turn is pending; the caller must also check that the SDK is idle. */
   get submittable(): boolean { return this.#phase === "idle" && !this.#signal; }
-  /** A peer message may wait for this turn's clean settle. */
-  get queueable(): boolean { return this.live && this.#known; }
+  /** A peer message may wait for this turn's clean settle; never in a fenced (cancelled) run. */
+  get queueable(): boolean { return this.live && this.#known && !this.#cancelled; }
   /** Mesh completions may claim continuation permits in this turn. */
   get continuable(): boolean { return this.live && this.#provenance !== "peer" && !this.#cancelled; }
   /** Whether `key` was submitted and its run has not started yet. */
@@ -77,7 +83,7 @@ export class TurnState<Peer = unknown> {
     this.#clearSignal();
     this.#peer = undefined; this.#notificationGoals = [];
     this.#submittedKey = undefined; this.#provenance = "unknown"; this.#source = "unknown"; this.#notification = false; this.#notified = false;
-    this.#inputAt = undefined;
+    this.#inputAt = undefined; this.#error = undefined; this.#compactAborted = false; this.#errorFence = false;
   }
 
   /** A new incarnation is ready. */
@@ -90,7 +96,7 @@ export class TurnState<Peer = unknown> {
   }
 
   /** Inbound latch: the current turn is cancelled and loses notification trust. */
-  cancel(): void { this.#cancelled = true; this.#notification = false; this.#notified = false; }
+  cancel(): void { this.#cancelled = true; this.#errorFence = false; this.#notification = false; this.#notified = false; }
 
   /** The local user explicitly reopens peer admission (/cross-session-resume). */
   resume(): void {
@@ -165,9 +171,10 @@ export class TurnState<Peer = unknown> {
   agentStart(signal: AbortSignal | undefined): void {
     if (this.#phase !== "busy") {
       if (this.#provenance !== "peer") this.#provenance = this.#source;
-      this.#prompt = undefined;
+      // Only a local user turn lifts a provider-error fence.
+      this.#prompt = undefined; if (this.#provenance === "user") this.#errorFence = false;
     }
-    this.#success = false; this.#source = "unknown"; this.#inputAt = undefined;
+    this.#success = false; this.#source = "unknown"; this.#inputAt = undefined; this.#error = undefined;
     this.#phase = "busy"; this.#epoch++;
     this.#clearSignal(); this.#signal = signal;
     if (!signal) return;
@@ -196,9 +203,13 @@ export class TurnState<Peer = unknown> {
   /** A Mesh continuation permit was claimed for this turn. */
   mesh(): void { this.#provenance = "mesh"; }
 
-  /** Assistant `message_end`. Returns true when the SDK reports an aborted response. */
-  assistantEnd(stopReason: unknown): boolean {
+  /**
+   * Assistant `message_end`. Returns true when the SDK reports an aborted response. The message is
+   * kept by reference, and only for `"error"`, for the persisted-evidence check.
+   */
+  assistantEnd(stopReason: unknown, message?: object): boolean {
     this.#success = stopReason === "stop"; // Errors revoke old-signal safe completion.
+    this.#error = stopReason === "error" && typeof message === "object" && message !== null ? message : undefined;
     return stopReason === "aborted";
   }
 
@@ -219,9 +230,30 @@ export class TurnState<Peer = unknown> {
   settle(): number {
     this.#clearSignal();
     this.#phase = "idle"; this.#provenance = "unknown"; this.#submittedKey = undefined;
+    if (this.#errorFence && this.#peer !== undefined) this.#cancelled = true; // A peer run only suspends a provider-error fence.
     this.#notification = false; this.#notified = false; this.#prompt = undefined; this.#peer = undefined; this.#notificationGoals = [];
-    this.#inputAt = undefined;
+    this.#inputAt = undefined; this.#error = undefined; this.#compactAborted = false;
     return ++this.#epoch;
+  }
+
+  /** A definite provider error failed this turn: cancelled, and notification tools stay fenced until a local user turn starts. */
+  fail(): void { this.cancel(); this.#errorFence = true; }
+
+  /** `session_compact_failed` with `aborted: true`: the turn's error is not a definite provider error. */
+  compactionAborted(): void { this.#compactAborted = true; }
+
+  /**
+   * The assistant `error` message of a turn that may be a definite provider error, or undefined when
+   * any cancellation signal voids it. The caller still has to confirm the SDK's persisted, unomitted copy.
+   */
+  providerError(aborted = false): object | undefined {
+    if (aborted || this.#compactAborted || !this.#error || !this.live || !this.#known || !(!this.#cancelled || this.#errorFence)) return undefined;
+    return this.#error;
+  }
+
+  /** True when the turn ended cleanly and is unsafe only because it inherited a provider-error fence. */
+  errorFenced(aborted = false): boolean {
+    return !aborted && !this.#compactAborted && this.#success && !!this.#signal && !this.#signal.aborted && this.#known && this.#cancelled && this.#errorFence;
   }
 
   /** Diagnostics only. */
