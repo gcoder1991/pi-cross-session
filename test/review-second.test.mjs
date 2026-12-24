@@ -100,9 +100,12 @@ for (const first of ['interactive', 'extension']) test(`second F2 real SDK downs
     b.setToolCall(call('Agent'));
     if (first === 'interactive') await b.session.sendUserMessage('independent extension request'); else await command(b, 'new genuine user WITHOUT resume');
     console.log(JSON.stringify({ evidence: 'F2 actual downstream handled', first, observed, executions: count.executions, result: result(b, 'Agent'), calls: b.calls.length, stopped: info(b).stopped }));
-    assert.equal(count.executions, first === 'interactive' ? 0 : 1);
-    if (first === 'interactive') { assert.equal(result(b, 'Agent')?.isError, true); assert.ok(JSON.stringify(result(b, 'Agent').content).includes(reason)); }
-    assert.equal(info(b).stopped, true); await assert.rejects(send(a, b, 'peer still refused'), e => e.code === 'stopped');
+    // An idle extension input is the trusted notification class, so the stale handled user
+    // source is replaced without lending it the user's turn and without a spurious latch.
+    assert.equal(count.executions, 1);
+    assert.ok(result(b, 'Agent')); assert.notEqual(result(b, 'Agent').isError, true);
+    assert.equal(info(b).stopped, first === 'extension');
+    if (first === 'extension') await assert.rejects(send(a, b, 'peer still refused'), e => e.code === 'stopped');
     assert.equal(b.calls.length, first === 'interactive' ? 2 : 3); assert.deepEqual(b.errors, []);
   } finally { gate.release(); await b.session.abort(); await prompt?.catch(() => {}); await b.close(); await a.close(); }
 });
@@ -119,7 +122,10 @@ test('second authority scope: closed peer/unknown/cancelled continuations gated;
     await b.emit('input', { source: 'interactive' }); await blocked();
     await b.emit('before_agent_start'); await b.emit('agent_start'); await blocked();
     await b.settled();
-    await b.busy('extension'); await blocked(); await b.settled();
+    // idle extension input is the trusted notification class
+    await b.busy('extension');
+    for (const [toolName, input] of sensitive) assert.equal(await b.emit('tool_call', { toolName, input }), undefined, toolName);
+    await b.settled();
     b.ctx.signal = new AbortController().signal; await b.emit('input', { source: 'interactive' }); await blocked();
     b.ctx.signal = undefined; b.setIdle(false); await b.emit('input', { source: 'interactive' }); await blocked(); b.setIdle(true);
     await b.busy(); assert.equal(await b.emit('tool_call', { toolName: 'Agent', input: {} }), undefined);
