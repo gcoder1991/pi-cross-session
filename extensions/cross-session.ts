@@ -566,18 +566,24 @@ export default function (pi: ExtensionAPI) {
     for (const entry of [...pending]) dropPending(entry.key, "dropped_cancelled");
   }
   // SDK evidence: the SDK persists the very `message_end` object right after the extension handlers
-  // and before agent_settled, and it appends a `context_edit` omitting the error entry before every
+  // and before agent_settled, and it appends a `context_edit` targeting that entry's ID before every
   // retry backoff and overflow recovery. The last assistant message on the active branch must be
-  // that same object, still an error, with no later context_edit. Anything else fails closed.
+  // that same object, still an error, with a valid entry ID and no later context_edit targeting it
+  // (or with an unreadable targetId). Anything else fails closed.
   function persistedProviderError(ctx: ExtensionContext, message: object): boolean {
     try {
-      const branch = ctx.sessionManager.getBranch() as { type?: unknown; message?: unknown }[];
+      const branch = ctx.sessionManager.getBranch() as { type?: unknown; id?: unknown; targetId?: unknown; message?: unknown }[];
+      const editedTargets = new Set<string>();
       for (let i = branch.length - 1; i >= 0; i--) {
         const entry = branch[i];
-        if (entry.type === "context_edit") return false;
+        if (entry.type === "context_edit") {
+          if (typeof entry.targetId !== "string" || !entry.targetId) return false;
+          editedTargets.add(entry.targetId);
+          continue;
+        }
         if (entry.type !== "message" || (entry.message as { role?: unknown } | undefined)?.role !== "assistant") continue;
         const persisted = entry.message as { stopReason?: unknown } | undefined;
-        return persisted === message && persisted.stopReason === "error";
+        return persisted === message && persisted.stopReason === "error" && typeof entry.id === "string" && !!entry.id && !editedTargets.has(entry.id);
       }
     } catch { /* No readable persisted evidence: fail closed. */ }
     return false;
@@ -1332,9 +1338,10 @@ export default function (pi: ExtensionAPI) {
     }
     if (message.role === "assistant" && message.stopReason === "error") status(key, "submitted", "SDK assistant error observed; inspect local SDK diagnostics");
   });
-  // An aborted compaction voids the provider-error exemption for the rest of this logical turn.
+  // An aborted automatic compaction voids the provider-error exemption for the rest of this logical
+  // turn. Manual /compact runs outside any turn (after awaiting abort()) and must not poison the next turn.
   pi.on("session_compact_failed", (event, ctx) => {
-    if (observes(ctx) && event.aborted === true) turn.compactionAborted();
+    if (observes(ctx) && event.aborted === true && event.reason !== "manual") turn.compactionAborted();
   });
   pi.on("agent_settled", async (event, ctx) => {
     if (!observes(ctx)) return;

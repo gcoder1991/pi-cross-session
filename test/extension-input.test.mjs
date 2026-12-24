@@ -99,3 +99,132 @@ test('component: extension input during a peer turn gains nothing', async () => 
     assert.deepEqual(await b.emit('tool_call', { toolName: 'Agent', input: {} }), blocked, 'the guard flag is on, and the turn was never relabelled');
   } finally { await b.close(); await a.close(); }
 });
+
+test('component: handled extension preflight grants no tool_call authority before agent_start', async () => {
+  const x = await component('preflight-ext', { guard: true, rpc: true });
+  try {
+    await x.emit('input', { source: 'extension' }); // handled: stays in preflight, no agent_start
+    assert.deepEqual(await x.emit('tool_call', { toolName: 'Agent', input: {} }), blocked, 'preflight must not leak notification authority');
+  } finally { await x.close(); }
+});
+
+test('component: local steer during preflight or before a second custom message keeps notification authority revoked', async () => {
+  const x = await component('steer-preflight-ext', { guard: true, rpc: true });
+  try {
+    await x.emit('input', { source: 'extension' }); // idle preflight
+    x.setIdle(false);
+    await x.emit('input', { source: 'interactive' }); // steer during preflight (e.g. async before_agent_start)
+    x.controller = new AbortController(); x.ctx.signal = x.controller.signal;
+    await x.emit('agent_start');
+    await x.emit('message_start', { message: { role: 'user', content: [] } });
+    assert.deepEqual(await x.emit('tool_call', { toolName: 'Agent', input: {} }), blocked, 'preflight steer revokes extension authority');
+    await x.settled();
+    assert.equal(info(x).stopped, false, 'steered extension turn keeps known origin');
+
+    // Busy local steer into a custom notification cannot be undone by a later custom message in the same turn.
+    x.setIdle(false); x.controller = new AbortController(); x.ctx.signal = x.controller.signal;
+    await x.emit('agent_start');
+    await x.emit('message_start', { message: { role: 'custom', customType: 'subagent-notification', details: {} } });
+    assert.equal(await x.emit('tool_call', { toolName: 'Agent', input: {} }), undefined);
+    await x.emit('input', { source: 'interactive' });
+    assert.deepEqual(await x.emit('tool_call', { toolName: 'Agent', input: {} }), blocked);
+    await x.emit('message_start', { message: { role: 'custom', customType: 'subagent-notification', details: {} } });
+    assert.deepEqual(await x.emit('tool_call', { toolName: 'Agent', input: {} }), blocked, 'a second custom message cannot undo a busy local steer');
+    await x.settled();
+    assert.equal(info(x).stopped, false);
+  } finally { await x.close(); }
+});
+
+test('component: trusted extension turn allows peer_goal bind/unbind/cancel/complete (never start) and narrows on goal-owned notifications', async () => {
+  const a = await component('goal-ext-peer'), b = await component('goal-ext-host', { guard: true, rpc: true });
+  try {
+    await b.busy();
+    const { details: started } = await b.tool('peer_goal', { action: 'start', objective: 'User authorized goal' });
+    assert.equal(await b.emit('tool_call', { toolName: 'Agent', toolCallId: 'goal-agent-call', input: {} }), undefined);
+    await b.emit('tool_result', { toolName: 'Agent', toolCallId: 'goal-agent-call', details: { agentId: 'owned-agent-1' }, isError: false });
+    await b.settled();
+
+    await b.busy('extension');
+    await assert.rejects(b.tool('peer_goal', { action: 'start', objective: 'nope' }), /start requires only an objective authorized by the current local user turn/);
+    const bound = await b.tool('peer_goal', { action: 'bind', goalId: started.goalId, peerIds: [a.peer.instanceId] });
+    assert.deepEqual(bound.details.peerIds, [a.peer.instanceId]);
+    const unbound = await b.tool('peer_goal', { action: 'unbind', goalId: started.goalId, peerIds: [a.peer.instanceId] });
+    assert.deepEqual(unbound.details.peerIds, []);
+
+    // A goal-owned notification joining the extension turn narrows it to the goal's scope.
+    await b.emit('message_start', { message: { role: 'custom', customType: 'subagent-notification', details: { ids: ['owned-agent-1'] } } });
+    assert.deepEqual(await b.emit('tool_call', { toolName: 'set_config', input: {} }), blocked, 'goal-owned notification narrows extension turn');
+    assert.equal(await b.emit('tool_call', { toolName: 'Agent', input: { resume: 'owned-agent-1' } }), undefined);
+    await assert.rejects(b.tool('peer_goal', { action: 'bind', goalId: started.goalId, peerIds: [a.peer.instanceId] }), /requires local/);
+    const completed = await b.tool('peer_goal', { action: 'complete', goalId: started.goalId });
+    assert.equal(completed.details.goalId, null);
+    await b.settled();
+
+    // Cancel also works from an unscoped trusted extension turn.
+    await b.busy();
+    const { details: second } = await b.tool('peer_goal', { action: 'start', objective: 'Second goal' });
+    await b.settled();
+    await b.busy('extension');
+    const cancelled = await b.tool('peer_goal', { action: 'cancel', goalId: second.goalId });
+    assert.equal(cancelled.details.goalId, null);
+    await b.settled();
+  } finally { await b.close(); await a.close(); }
+});
+
+test('real SDK: busy-time extension steer during guarded peer turn gains nothing', { timeout: 15000 }, async () => {
+  const a = await make('busy-ext-A'), count = { executions: 0 };
+  const b = await make('busy-ext-B', { rpc: true, guard: true, tools: ['Agent'], extra: inert('Agent', count) });
+  const gate = hold();
+  try {
+    b.session.setActiveToolsByName(['Agent']);
+    b.setGate(gate);
+    assert.equal((await send(a, b, 'PEER_OWNED_TURN')).details.status, 'submitted');
+    await until(() => b.calls.length === 1);
+    b.setToolCall(call('Agent'));
+    await b.session.sendUserMessage('BUSY_EXTENSION_STEER', { deliverAs: 'steer' });
+    gate.release();
+    await until(() => b.calls.length === 3 && b.settled, 'steered peer turn settled');
+    assert.equal(count.executions, 0, 'busy extension steer cannot grant authority to a peer turn');
+    assert.equal(result(b, 'Agent')?.isError, true);
+    assert.ok(JSON.stringify(result(b, 'Agent').content).includes(reason));
+    assert.deepEqual(b.errors, []);
+  } finally { gate.release(); await b.session.abort(); await b.close(); await a.close(); }
+});
+
+test('real SDK: queued peer flushes behind a clean trusted extension turn; deferred sendUserMessage from agent_settled works', { timeout: 15000 }, async () => {
+  const a = await make('flush-ext-A'), count = { executions: 0 };
+  let triggerDeferred = false;
+  const b = await make('flush-ext-B', {
+    rpc: true, guard: true, tools: ['Agent'],
+    extra: pi => {
+      inert('Agent', count)(pi);
+      pi.on('agent_settled', () => {
+        if (!triggerDeferred) return;
+        triggerDeferred = false;
+        pi.sendUserMessage('DEFERRED_FROM_AGENT_SETTLED');
+      });
+    },
+  });
+  const gate = hold();
+  try {
+    b.session.setActiveToolsByName(['Agent']);
+    b.setGate(gate);
+    const extTurn = b.session.sendUserMessage('HELD_EXTENSION_TURN');
+    await until(() => b.calls.length === 1);
+    assert.equal((await send(a, b, 'QUEUED_BEHIND_EXTENSION')).details.status, 'queued');
+    gate.release();
+    await extTurn;
+    await until(() => b.calls.length === 2 && b.settled, 'queued peer flushed behind extension turn');
+    assert.equal(info(b).stopped, false);
+    assert.match(JSON.stringify(b.calls[1].messages), /QUEUED_BEHIND_EXTENSION/);
+
+    // Trigger ctx.sendUserMessage inside agent_settled (deferred settled action path).
+    triggerDeferred = true;
+    b.setToolCalls([null, call('Agent')]);
+    await command(b, 'TRIGGER_DEFERRED_EXTENSION');
+    await until(() => b.calls.length === 5 && b.settled, 'deferred extension turn ran and settled');
+    assert.equal(count.executions, 1, 'deferred sendUserMessage from agent_settled is trusted');
+    assert.equal(info(b).stopped, false);
+    assert.deepEqual(b.errors, []);
+  } finally { gate.release(); await b.session.abort(); await b.close(); await a.close(); }
+});

@@ -162,6 +162,21 @@ const closed = {
     branch.push({ type: 'context_edit', id: randomUUID(), parentId: null, timestamp: stamp(), targetId: entry.id, replacement: null });
     await b.settled(false);
   },
+  'context-edit-replacement': async (b, branch) => {
+    const { entry } = await providerError(b, branch);
+    branch.push({ type: 'context_edit', id: randomUUID(), parentId: null, timestamp: stamp(), targetId: entry.id, replacement: { content: 'edited' } });
+    await b.settled(false);
+  },
+  'context-edit-malformed-target': async (b, branch) => {
+    await providerError(b, branch);
+    branch.push({ type: 'context_edit', id: randomUUID(), parentId: null, timestamp: stamp(), targetId: '', replacement: null });
+    await b.settled(false);
+  },
+  'missing-entry-id': async (b, branch) => {
+    const { entry } = await providerError(b, branch);
+    entry.id = '';
+    await b.settled(false);
+  },
   'replaced': async (b, branch) => {
     const { message } = await providerError(b, branch, { persist: false });
     branch.push({ type: 'message', id: randomUUID(), parentId: null, timestamp: stamp(), message: { ...message } });
@@ -222,6 +237,69 @@ test('component: a failed but not aborted compaction does not void the exemption
     await b.emit('session_compact_failed', { reason: 'threshold', errorMessage: 'fixture', aborted: false, willRetry: false, fromExtension: false });
     await b.settled(false);
     assert.equal(info(b).stopped, false);
+  } finally { await b.close(); await a.close(); }
+});
+
+test('component: an unrelated context_edit targeting an earlier entry does not mask a persisted provider error', async () => {
+  const a = await component('pe-unrelated-edit-a'), { b, branch } = await branchHost('pe-unrelated-edit-b');
+  try {
+    const userEntry = { type: 'message', id: randomUUID(), parentId: null, timestamp: stamp(), message: { role: 'user', content: [{ type: 'text', text: 'hi' }] } };
+    branch.push(userEntry);
+    await b.busy();
+    await providerError(b, branch);
+    branch.push({ type: 'context_edit', id: randomUUID(), parentId: null, timestamp: stamp(), targetId: userEntry.id, replacement: { content: 'redacted' } });
+    await b.settled(false);
+    assert.equal(info(b).stopped, false, 'context_edit targeting an earlier user entry must not mask the unomitted error');
+    assert.equal((await wire(a, b, message('AFTER_UNRELATED_EDIT'))).status, 'submitted');
+  } finally { await b.close(); await a.close(); }
+});
+
+test('component: idle manual compaction abort does not poison the next turn, unlike automatic compaction abort', async () => {
+  const a = await component('pe-manual-compact-a'), { b, branch } = await branchHost('pe-manual-compact-b');
+  try {
+    await b.emit('session_compact_failed', { reason: 'manual', aborted: true, willRetry: false, fromExtension: false });
+    await b.busy();
+    await providerError(b, branch);
+    await b.settled(false);
+    assert.equal(info(b).stopped, false, 'manual /compact abort outside any turn must not poison the next 400');
+
+    // Contrast: automatic overflow compaction abort still latches.
+    await b.busy();
+    await providerError(b, branch);
+    await b.emit('session_compact_failed', { reason: 'overflow', aborted: true, willRetry: false, fromExtension: false });
+    await b.settled(false);
+    assert.equal(info(b).stopped, true, 'aborted automatic compaction must latch');
+  } finally { await b.close(); await a.close(); }
+});
+
+test('component: handled local input after provider error never unfences notifications or extension runs', async () => {
+  const a = await component('pe-handled-a'), { b, branch } = await branchHost('pe-handled-b', { guard: true });
+  try {
+    await b.busy();
+    await providerError(b, branch);
+    await b.settled(false);
+    assert.equal(info(b).stopped, false);
+
+    // Handled interactive input (starts no run) must not lift the provider-error fence.
+    await b.emit('input', { source: 'interactive' });
+    await b.emit('before_agent_start', { messageType: 'custom' });
+    await notification(b);
+    assert.equal((await gate(b, 'after-handled-notify'))?.block, true, 'notification stays fenced after handled local input');
+    assert.equal((await wire(a, b, message('BUSY_FENCED_NOTIFY'))).status, 'busy');
+    await b.settled();
+    assert.equal(info(b).stopped, false, 'clean fenced notification still does not pause the inbox');
+
+    await b.emit('input', { source: 'interactive' });
+    await b.busy('extension');
+    assert.equal((await b.emit('tool_call', { toolName: 'Agent', input: {} }))?.block, true, 'extension turn stays fenced after handled local input');
+    assert.equal((await wire(a, b, message('BUSY_FENCED_EXT'))).status, 'busy');
+    await b.settled();
+    assert.equal(info(b).stopped, false, 'clean fenced extension turn does not pause the inbox');
+
+    // Only a genuine started local user turn lifts the fence.
+    await b.busy();
+    assert.equal(await gate(b, 'real-user'), undefined);
+    await b.settled();
   } finally { await b.close(); await a.close(); }
 });
 

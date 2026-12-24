@@ -80,13 +80,13 @@ test('real SDK: one transient heartbeat write failure keeps the inbox open', { t
 
 for (const first of ['interactive', 'extension']) test(`second F2 real SDK downstream handled ${first}: next idle input replaces stale source, NOT inbound stop`, async () => {
   const count = { executions: 0 }, observed = [];
-  const a = await make('handled-sender'), b = await make('handled-' + first, { rpc: true, retry: true, tools: ['Agent'], extra: pi => {
+  const a = await make('handled-sender'), b = await make('handled-' + first, { rpc: true, retry: true, tools: ['Agent', 'peer_goal'], extra: pi => {
     inert('Agent', count)(pi);
     pi.on('input', (event, ctx) => { observed.push({ text: event.text, source: event.source, idle: ctx.isIdle(), signal: !!ctx.signal }); if (event.text === 'consume without agent') return { action: 'handled' }; });
   } });
   const gate = hold(); let prompt;
   try {
-    b.session.setActiveToolsByName(['Agent']);
+    b.session.setActiveToolsByName(['Agent', 'peer_goal']);
     if (first === 'extension') {
       b.setGate(gate); prompt = command(b, 'user run to cancel'); await until(() => b.calls.length === 1);
       await b.session.abort(); gate.release(); await prompt; assert.equal(info(b).stopped, true);
@@ -97,13 +97,25 @@ for (const first of ['interactive', 'extension']) test(`second F2 real SDK downs
     assert.ok(!b.events.slice(eventsBefore).some(e => ['agent_start', 'agent_settled'].includes(e)));
     // Cross has seen preflight, but there was no SDK run or settled callback.
     assert.equal(observed.at(-1).source, first); assert.equal(observed.at(-1).idle, true); assert.equal(observed.at(-1).signal, false);
-    b.setToolCall(call('Agent'));
-    if (first === 'interactive') await b.session.sendUserMessage('independent extension request'); else await command(b, 'new genuine user WITHOUT resume');
+    if (first === 'interactive') {
+      // Request both Agent (allowed for trusted extension turns) and peer_goal start (user-only)
+      // in the same turn to prove the stale handled user source was dropped, not inherited.
+      b.setToolCall([call('Agent'), { name: 'peer_goal', arguments: { action: 'start', objective: 'must reject non-user' } }]);
+      await b.session.sendUserMessage('independent extension request');
+    } else {
+      b.setToolCall(call('Agent'));
+      await command(b, 'new genuine user WITHOUT resume');
+    }
     console.log(JSON.stringify({ evidence: 'F2 actual downstream handled', first, observed, executions: count.executions, result: result(b, 'Agent'), calls: b.calls.length, stopped: info(b).stopped }));
     // An idle extension input is the trusted notification class, so the stale handled user
     // source is replaced without lending it the user's turn and without a spurious latch.
     assert.equal(count.executions, 1);
     assert.ok(result(b, 'Agent')); assert.notEqual(result(b, 'Agent').isError, true);
+    if (first === 'interactive') {
+      const goalResult = result(b, 'peer_goal');
+      assert.equal(goalResult?.isError, true, 'extension turn must not inherit handled user provenance for peer_goal start');
+      assert.match(JSON.stringify(goalResult.content), /start requires only an objective authorized by the current local user turn/);
+    }
     assert.equal(info(b).stopped, first === 'extension');
     if (first === 'extension') await assert.rejects(send(a, b, 'peer still refused'), e => e.code === 'stopped');
     assert.equal(b.calls.length, first === 'interactive' ? 2 : 3); assert.deepEqual(b.errors, []);

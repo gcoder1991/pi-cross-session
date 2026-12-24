@@ -53,15 +53,28 @@ test('auto-resume: extension turns and turns with no input do not reopen the inb
   } finally { await b.close(); await a.close(); }
 });
 
-test('auto-resume: a clean, trusted extension turn still does not reopen the inbox', async () => {
+test('auto-resume: handled local input does not unfence extension turns, and even an unfenced clean extension turn does not reopen the inbox', async () => {
   const a = await component('ar-ext-A'), b = await component('ar-ext-B', { autoResume: true, rpc: true });
   try {
     await latched(b);
-    await b.emit('input', { source: 'interactive' }); // starts no run: clears the cancellation, not `stopped`
+    await b.emit('input', { source: 'interactive' }); // handled: starts no run, must not lift the abort fence
     await b.busy('extension');
-    // The real SDK emits message_start for the prompt message; the stub does not (see userTurn).
     await b.emit('message_start', { message: { role: 'user', content: [] } });
-    assert.equal(await b.emit('tool_call', { toolName: 'Agent', input: {} }), undefined, 'the turn was trusted, not merely unsafe');
+    assert.equal((await b.emit('tool_call', { toolName: 'Agent', input: {} }))?.block, true, 'handled local input must not unfence the extension turn');
+    await b.settled();
+    assert.equal(info(b).stopped, true);
+
+    // Lift the abort fence with a real local user turn while auto-resume is temporarily off, keeping stopped=true,
+    // then re-enable auto-resume and verify a genuinely safe, trusted extension turn still cannot reopen the inbox.
+    b.runtime.flagValues.set('cross-session-auto-resume', false);
+    await userTurn(b);
+    await b.settled();
+    assert.equal(info(b).stopped, true, 'still closed without auto-resume');
+    b.runtime.flagValues.set('cross-session-auto-resume', true);
+
+    await b.busy('extension');
+    await b.emit('message_start', { message: { role: 'user', content: [] } });
+    assert.equal(await b.emit('tool_call', { toolName: 'Agent', input: {} }), undefined, 'the extension turn is now trusted and safe');
     await b.settled();
     assert.equal(info(b).stopped, true, 'a safe extension turn is not the local user');
     assert.equal((await wire(a, b, message('still closed'))).status, 'stopped');

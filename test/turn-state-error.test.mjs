@@ -61,7 +61,7 @@ test('turn-state-error: fail() fences notifications until a local user turn star
   notification(turn); turn.message('custom', () => ['goal-1']);
   assert.equal(turn.queueable, false, 'a fenced run can never flush, so peers get busy');
   assert.equal(turn.continuable, false);
-  assert.equal(turn.notification, true, 'the notification runs, only without tool authority');
+  assert.equal(turn.notification, false, 'a fenced notification keeps known origin without tool authority');
   turn.assistantEnd('stop');
   assert.equal(turn.outcome().safe, false);
   assert.equal(turn.errorFenced(), true, 'clean except for the inherited fence');
@@ -115,13 +115,122 @@ test('turn-state-error: a real cancel() takes over from the provider-error fence
   assert.equal(turn.cancelled, false, 'a peer submission can only happen after a local reopen');
 });
 
-test('turn-state-error: a handled local input followed by a peer turn re-fences (conservative)', () => {
+test('turn-state-error: a handled local input never lifts the provider-error fence', () => {
   const { turn } = fixture();
   fenced(turn);
   turn.input(true, true, 0); // handled: no run follows
-  assert.equal(turn.cancelled, false, 'input() clears the observed cancellation');
+  assert.equal(turn.cancelled, true, 'handled local input leaves the fence intact');
+  // A following custom notification stays fenced and settles errorFenced without lifting it.
+  turn.beforeAgentStart('custom'); turn.agentStart(fresh()); turn.message('custom', noGoals);
+  assert.equal(turn.cancelled, true); assert.equal(turn.notification, false); assert.equal(turn.queueable, false);
+  turn.assistantEnd('stop'); assert.equal(turn.outcome().safe, false); assert.equal(turn.errorFenced(), true);
+  turn.settle(); assert.equal(turn.cancelled, true);
+  // Handled local input followed by abandon() or idle extension input also stays fenced.
+  turn.input(true, true, 100);
+  assert.equal(turn.abandon(true, 60_100, 60_000), true);
+  assert.equal(turn.cancelled, true);
+  turn.input(true, true, 200);
+  turn.input(false, true, 201, true);
+  turn.beforeAgentStart('user'); turn.agentStart(fresh()); turn.message('user', noGoals);
+  assert.equal(turn.cancelled, true); assert.equal(turn.notification, false); assert.equal(turn.queueable, false);
+  turn.assistantEnd('stop'); assert.equal(turn.outcome().safe, false); assert.equal(turn.errorFenced(), true);
+  turn.settle(); assert.equal(turn.cancelled, true);
+  // A following peer turn only suspends the fence and restores it on settle.
   turn.submit('k', {}); turn.agentStart(fresh()); turn.assistantEnd('stop'); turn.settle();
-  assert.equal(turn.cancelled, true, 'the provider-error fence outlives the handled input');
+  assert.equal(turn.cancelled, true, 'the provider-error fence outlives handled input and peer runs');
+});
+
+test('turn-state-error: idle extension input under provider-error fence has known origin without tool authority', () => {
+  const { turn } = fixture(), m2 = {};
+  fenced(turn);
+  turn.input(false, true, 0, true);
+  turn.beforeAgentStart('user'); turn.agentStart(fresh()); turn.message('user', noGoals);
+  assert.equal(turn.cancelled, true); assert.equal(turn.notification, false);
+  assert.equal(turn.queueable, false); assert.equal(turn.continuable, false);
+  turn.assistantEnd('stop');
+  assert.equal(turn.outcome().safe, false);
+  assert.equal(turn.errorFenced(), true, 'clean fenced extension run does not pause the inbox');
+  assert.equal(turn.errorFenced(true), false);
+  turn.settle(); assert.equal(turn.cancelled, true);
+
+  // A second definite provider error in a fenced extension run stays provider evidence.
+  turn.input(false, true, 0, true);
+  turn.beforeAgentStart('user'); turn.agentStart(fresh()); turn.message('user', noGoals);
+  turn.assistantEnd('error', m2);
+  assert.equal(turn.providerError(), m2);
+  turn.fail(); turn.settle(); assert.equal(turn.cancelled, true);
+});
+
+test('turn-state-error: idle extension input after a real cancel() is never exempt', () => {
+  const { turn } = fixture(), m2 = {};
+  turn.input(true, true, 0); turn.agentStart(fresh()); turn.message('user', noGoals); turn.cancel(); turn.settle();
+  turn.input(false, true, 0, true); turn.beforeAgentStart('user'); turn.agentStart(fresh()); turn.message('user', noGoals);
+  assert.equal(turn.cancelled, true); assert.equal(turn.notification, false); assert.equal(turn.queueable, false);
+  turn.assistantEnd('stop');
+  assert.equal(turn.outcome().safe, false);
+  assert.equal(turn.errorFenced(), false, 'a real cancellation is never exempted as a provider error');
+  turn.assistantEnd('error', m2);
+  assert.equal(turn.providerError(), undefined, 'a real cancellation voids the provider-error exemption');
+});
+
+test('turn-state-error: unfenced idle extension input hitting a provider error is eligible evidence', () => {
+  const { turn } = fixture(), m = {};
+  turn.input(false, true, 0, true); turn.beforeAgentStart('user'); turn.agentStart(fresh()); turn.message('user', noGoals);
+  assert.equal(turn.notification, true);
+  turn.assistantEnd('error', m);
+  assert.equal(turn.providerError(), m);
+});
+
+test('turn-state-error: restart() is self-contained and resume() preserves active fences while clearing stale turn state', () => {
+  const m = {};
+  const restarted = fixture().turn;
+  fenced(restarted); restarted.compactionAborted();
+  restarted.restart(true); // without fence()
+  assert.equal(restarted.cancelled, false);
+  definiteError(restarted, fresh(), m);
+  assert.equal(restarted.providerError(), m, 'restart() cleared stale compaction and fence state');
+  restarted.settle();
+  restarted.submit('k', {}); restarted.agentStart(fresh()); restarted.assistantEnd('stop'); restarted.settle();
+  assert.equal(restarted.cancelled, false, 'old error fence does not survive restart()');
+
+  const resumed = fixture().turn;
+  fenced(resumed); resumed.compactionAborted();
+  resumed.resume();
+  assert.equal(resumed.phase, 'idle'); assert.equal(resumed.submittable, true);
+  assert.equal(resumed.cancelled, true, 'resume() preserves the provider-error fence');
+  notification(resumed); resumed.message('custom', noGoals); resumed.assistantEnd('stop');
+  assert.equal(resumed.errorFenced(), true, 'stale compaction flag was cleared while fence remained');
+  resumed.settle();
+});
+
+test('turn-state-error: compaction flag clears across idle turn starts but persists across pre-prompt compaction', () => {
+  const m = {};
+  // Idle compaction abort cleared when a new local input or peer submission starts.
+  const idle = fixture().turn;
+  idle.compactionAborted();
+  definiteError(idle, fresh(), m);
+  assert.equal(idle.providerError(), m, 'input() clears a stale idle compaction flag');
+  idle.settle();
+
+  const peer = fixture().turn;
+  peer.compactionAborted();
+  peer.submit('k', {}); peer.agentStart(fresh()); peer.message('custom', noGoals); peer.assistantEnd('error', m);
+  assert.equal(peer.providerError(), m, 'submit() clears a stale idle compaction flag');
+
+  // Pre-prompt automatic compaction happens between input() and beforeAgentStart()/agentStart().
+  const prePromptUser = fixture().turn;
+  prePromptUser.input(true, true, 0);
+  prePromptUser.compactionAborted();
+  prePromptUser.beforeAgentStart('user'); prePromptUser.agentStart(fresh()); prePromptUser.message('user', noGoals);
+  prePromptUser.assistantEnd('error', m);
+  assert.equal(prePromptUser.providerError(), undefined, 'pre-prompt automatic compaction abort voids exemption');
+
+  // Notification runs have no input event: pre-prompt automatic compaction arrives before beforeAgentStart("custom").
+  const prePromptNotification = fixture().turn;
+  prePromptNotification.compactionAborted();
+  prePromptNotification.beforeAgentStart('custom'); prePromptNotification.agentStart(fresh()); prePromptNotification.message('custom', noGoals);
+  prePromptNotification.assistantEnd('error', m);
+  assert.equal(prePromptNotification.providerError(), undefined, 'pre-prompt compaction abort on a notification run voids exemption');
 });
 
 test('turn-state-error: fenced runs that are not clean are not exempt', () => {

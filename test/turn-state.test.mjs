@@ -41,7 +41,8 @@ function extensionRun(turn) {
 test('turn-state: idle extension input is a trusted, non-user turn', () => {
   const { turn } = fixture();
   turn.input(false, true, 0, true);
-  assert.equal(turn.phase, 'preflight'); assert.equal(turn.provenance, 'unknown'); assert.equal(turn.notification, true);
+  assert.equal(turn.phase, 'preflight'); assert.equal(turn.provenance, 'unknown');
+  assert.equal(turn.notification, false, 'notification authority activates at agentStart, never in preflight');
   turn.beforeAgentStart(undefined); turn.agentStart(new AbortController().signal); turn.message('user', noGoals);
   assert.equal(turn.provenance, 'unknown'); assert.equal(turn.notification, true);
   assert.equal(turn.queueable, true); assert.equal(turn.continuable, true);
@@ -50,13 +51,27 @@ test('turn-state: idle extension input is a trusted, non-user turn', () => {
   turn.settle(); assert.equal(turn.notification, false, 'settle clears the trust for the next turn');
 });
 
-test('turn-state: a local steer revokes extension authority, not the outcome', () => {
+test('turn-state: a local steer revokes extension authority in busy and preflight, not the outcome', () => {
   const { turn } = fixture();
   extensionRun(turn);
   turn.input(true, false, 0); // steer while busy
   assert.equal(turn.notification, false); assert.equal(turn.queueable, true, 'the origin stays known');
+  turn.message('custom', noGoals);
+  assert.equal(turn.notification, false, 'a later custom message cannot undo a busy local steer');
   turn.assistantEnd('stop');
   assert.deepEqual(turn.outcome(), { safe: true, userTurn: false });
+
+  // Local steer arriving during preflight (e.g. async before_agent_start while !idle) also revokes it.
+  const preflight = fixture().turn;
+  preflight.input(false, true, 0, true);
+  preflight.input(true, false, 1); // non-idle steer during preflight
+  preflight.beforeAgentStart('user');
+  preflight.agentStart(new AbortController().signal);
+  preflight.message('user', noGoals);
+  assert.equal(preflight.notification, false, 'preflight local steer revokes extension tool authority');
+  assert.equal(preflight.queueable, true, 'origin stays known despite preflight steer');
+  preflight.assistantEnd('stop');
+  assert.deepEqual(preflight.outcome(), { safe: true, userTurn: false });
 });
 
 test('turn-state: extension input gains nothing while busy or during our submission', () => {
@@ -79,22 +94,31 @@ test('turn-state: fail-closed for other non-local sources', () => {
   assert.equal(turn.notification, false); assert.equal(turn.outcome().safe, false);
 });
 
-test('turn-state: extension input never clears an observed cancellation', () => {
+test('turn-state: extension input and handled local input never clear an observed cancellation', () => {
   const { turn } = fixture();
   turn.input(true, true, 0); turn.agentStart(new AbortController().signal); turn.cancel(); turn.settle();
   turn.input(false, true, 0, true);
   assert.equal(turn.cancelled, true); assert.equal(turn.notification, false);
   turn.agentStart(new AbortController().signal); turn.message('user', noGoals); turn.assistantEnd('stop');
-  assert.equal(turn.outcome().safe, false);
+  assert.equal(turn.notification, false); assert.equal(turn.outcome().safe, false);
   turn.settle();
-  turn.input(true, true, 0); assert.equal(turn.cancelled, false, 'only local input clears the fence');
+  turn.input(true, true, 0);
+  assert.equal(turn.cancelled, true, 'a handled local input alone never lifts the cancellation fence');
+  // A custom notification or extension input after a handled local input stays fenced.
+  turn.beforeAgentStart('custom'); turn.agentStart(new AbortController().signal); turn.message('custom', noGoals);
+  assert.equal(turn.cancelled, true); assert.equal(turn.notification, false);
+  turn.assistantEnd('stop'); assert.equal(turn.outcome().safe, false); turn.settle();
+  // Only a started genuine local user turn lifts the fence.
+  turn.input(true, true, 0); turn.beforeAgentStart('user'); turn.agentStart(new AbortController().signal); turn.message('user', noGoals);
+  assert.equal(turn.cancelled, false, 'a started local user turn lifts the fence');
 });
 
 test('turn-state: handled local input replaced by extension input loses the user source', () => {
   const { turn } = fixture();
   turn.input(true, true, 0); turn.input(false, true, 0, true);
-  assert.equal(turn.provenance, 'unknown'); assert.equal(turn.notification, true);
+  assert.equal(turn.provenance, 'unknown'); assert.equal(turn.notification, false, 'preflight stays unprivileged');
   turn.agentStart(new AbortController().signal); turn.message('user', noGoals); turn.assistantEnd('stop');
+  assert.equal(turn.notification, true);
   assert.deepEqual(turn.outcome(), { safe: true, userTurn: false });
 });
 
@@ -102,8 +126,10 @@ test('turn-state: an abandoned extension preflight leaves no authority', () => {
   const grace = 60_000;
   const { turn } = fixture();
   turn.input(false, true, 1000, true);
+  assert.equal(turn.notification, false, 'preflight does not grant tool authority');
   assert.equal(turn.abandon(true, 1000 + grace, grace), true); assert.equal(turn.notification, false);
   turn.beforeAgentStart(undefined); turn.agentStart(new AbortController().signal); turn.assistantEnd('stop');
+  assert.equal(turn.notification, false);
   assert.equal(turn.outcome().safe, false, 'the stale trust must not survive the expired preflight');
   const expired = fixture().turn;
   expired.input(false, true, 0, true); expired.abandon(true, grace, grace); expired.submit('k', {});
@@ -111,22 +137,56 @@ test('turn-state: an abandoned extension preflight leaves no authority', () => {
   assert.equal(expired.notification, false, 'a peer-submitted turn never carries notification authority');
   // submit()'s own reset, pinned without the preceding abandon.
   const direct = fixture().turn;
-  direct.input(false, true, 0, true); assert.equal(direct.notification, true); direct.submit('k', {});
-  assert.equal(direct.notification, false);
+  direct.input(false, true, 0, true); direct.submit('k', {});
+  direct.agentStart(new AbortController().signal); direct.message('user', noGoals);
+  assert.equal(direct.notification, false); assert.equal(direct.provenance, 'peer');
 });
 
 test('turn-state: defense-in-depth resets leave no trust for a later run', () => {
-  // beforeAgentStart("custom") drops a pending extension input's trust: the custom run is not
+  // beforeAgentStart("custom") drops a pending extension source: the custom run is not
   // that input's run, and takes authority only from its own message_start.
   const custom = fixture().turn;
-  custom.input(false, true, 0, true); assert.equal(custom.notification, true);
-  custom.beforeAgentStart('custom'); assert.equal(custom.notification, false);
+  custom.input(false, true, 0, true);
+  custom.beforeAgentStart('custom');
   custom.agentStart(new AbortController().signal); custom.assistantEnd('stop');
-  assert.equal(custom.outcome().safe, false, 'the cleared trust cannot make the run safe');
-  // restart() is self-contained even when a caller skips fence(): no trust outlives the incarnation.
+  assert.equal(custom.notification, false);
+  assert.equal(custom.outcome().safe, false, 'the cleared source cannot make the run safe');
+  // restart() is self-contained even when a caller skips fence(): no source/trust outlives the incarnation.
   const fresh = fixture().turn;
-  fresh.input(false, true, 0, true); assert.equal(fresh.notification, true);
-  fresh.restart(true); assert.equal(fresh.notification, false);
+  fresh.input(false, true, 0, true);
+  fresh.restart(true);
+  fresh.agentStart(new AbortController().signal); fresh.assistantEnd('stop');
+  assert.equal(fresh.notification, false); assert.equal(fresh.outcome().safe, false);
+});
+
+test('turn-state: hookless custom run rolls back a fence lifted by a handled local input (one-shot)', () => {
+  for (const kind of ['cancel', 'fail']) {
+    const { turn } = fixture();
+    turn.input(true, true, 0); turn.agentStart(new AbortController().signal); turn.message('user', noGoals);
+    if (kind === 'cancel') turn.cancel(); else turn.fail();
+    turn.settle();
+    turn.input(true, true, 0); // handled local input
+    turn.agentStart(new AbortController().signal); // before_agent_start skipped
+    turn.message('custom', noGoals);
+    assert.equal(turn.provenance, 'unknown');
+    assert.equal(turn.cancelled, true, `${kind}: hookless custom run restores the prior fence`);
+    assert.equal(turn.notification, false);
+    assert.equal(turn.queueable, false);
+    turn.assistantEnd('stop');
+    assert.equal(turn.outcome().safe, false);
+    assert.equal(turn.errorFenced(), kind === 'fail');
+    turn.settle();
+    assert.equal(turn.cancelled, true, `${kind}: restored fence survives settle`);
+  }
+  // Positive control: once the first prompt message is 'user', priorFence is consumed and a later
+  // custom message in the same turn never restores the old fence.
+  const { turn } = fixture();
+  turn.input(true, true, 0); turn.agentStart(new AbortController().signal); turn.fail(); turn.settle();
+  turn.input(true, true, 0); turn.agentStart(new AbortController().signal); turn.message('user', noGoals);
+  turn.message('custom', noGoals);
+  assert.equal(turn.provenance, 'user'); assert.equal(turn.cancelled, false);
+  turn.assistantEnd('stop'); assert.deepEqual(turn.outcome(), { safe: true, userTurn: true });
+  turn.settle(); assert.equal(turn.cancelled, false);
 });
 
 test('turn-state: a notification run after a handled user input is safe but not a user turn', () => {
@@ -162,13 +222,15 @@ test('turn-state: a handled input preflight expires lazily, never while a run ma
   turn.submit('k', {}); assert.equal(turn.abandon(true, grace * 3, grace), false, 'peer submissions have their own timer');
 });
 
-test('turn-state: a local steer into a notification run fences its authority, not its outcome', () => {
+test('turn-state: a local steer into a notification run fences its authority for the whole turn, not its outcome', () => {
   const { turn } = fixture();
   turn.beforeAgentStart('custom'); turn.agentStart(new AbortController().signal);
   turn.message('custom', noGoals); assert.equal(turn.notification, true); assert.equal(turn.queueable, true);
   turn.input(true, false, 0); // steer while busy
   assert.equal(turn.notification, false, 'the notification loses tool authority');
   assert.equal(turn.queueable, true, 'peers may still wait for this turn');
+  turn.message('custom', noGoals);
+  assert.equal(turn.notification, false, 'a subsequent custom message cannot re-grant revoked notification authority');
   turn.message('user', noGoals); turn.assistantEnd('stop');
   assert.deepEqual(turn.outcome(), { safe: true, userTurn: false }, 'a clean settle, but not a user turn');
   turn.settle();
@@ -221,13 +283,14 @@ test('turn-state: abort signals call back once and are released on settle', () =
   assert.equal(aborts.length, 2, 'an already aborted signal calls back immediately');
 });
 
-test('turn-state: cancellation persists until new local input or submission', () => {
+test('turn-state: cancellation persists until a new local user turn starts or a submission', () => {
   const { turn } = fixture();
   turn.input(true, true, 0); turn.agentStart(new AbortController().signal); turn.message('custom', noGoals);
   turn.cancel(); assert.equal(turn.notification, false); assert.equal(turn.continuable, false);
   turn.assistantEnd('stop'); assert.equal(turn.outcome().safe, false);
   turn.settle(); assert.equal(turn.cancelled, true);
-  turn.input(true, true, 0); assert.equal(turn.cancelled, false);
+  turn.input(true, true, 0); assert.equal(turn.cancelled, true, 'handled local input does not lift cancellation before agentStart');
+  turn.agentStart(new AbortController().signal); assert.equal(turn.cancelled, false, 'started local user turn lifts cancellation');
   turn.settle(); turn.cancel(); turn.submit('k', {}); assert.equal(turn.cancelled, false);
 });
 
